@@ -77,6 +77,59 @@ interface GatewayRequest extends Request {
   runCtx?: RunTokenContext;
 }
 
+/** Shared metering: CostLog + Run rollup + billing meter + LLM_CALL event. */
+async function meterLlmCall(
+  ctx: RunTokenContext,
+  args: { model: string; inputTokens: number; outputTokens: number; durationMs: number; pricing: ResolvedPricing | null }
+): Promise<void> {
+  const costUsd = args.pricing ? computeCostUsd(args.pricing, args.inputTokens, args.outputTokens) : 0;
+  const costDecimal = new Prisma.Decimal(costUsd);
+  const [costLogRow] = await prisma.$transaction([
+    prisma.costLog.create({
+      data: {
+        tenantId: ctx.tenantId,
+        workspaceId: ctx.workspaceId,
+        agentId: ctx.agentId,
+        runId: ctx.runId,
+        provider: "anthropic",
+        model: args.model,
+        inputTokens: args.inputTokens,
+        outputTokens: args.outputTokens,
+        costUsd: costDecimal,
+      },
+    }),
+    prisma.run.update({
+      where: { id: ctx.runId },
+      data: {
+        inputTokens: { increment: args.inputTokens },
+        outputTokens: { increment: args.outputTokens },
+        costUsd: { increment: costDecimal },
+      },
+    }),
+  ]);
+  await recordUsage({
+    tenantId: ctx.tenantId,
+    meter: MeterKind.LLM_TOKENS,
+    quantity: args.inputTokens + args.outputTokens,
+    costUsd,
+    idempotencyKey: `costlog:${costLogRow.id}`,
+  });
+  await emit({
+    tenantId: ctx.tenantId,
+    workspaceId: ctx.workspaceId,
+    runId: ctx.runId,
+    type: RunEventType.LLM_CALL,
+    payload: {
+      provider: "anthropic",
+      model: args.model,
+      inputTokens: args.inputTokens,
+      outputTokens: args.outputTokens,
+      costUsd,
+      durationMs: args.durationMs,
+    },
+  });
+}
+
 /**
  * Internal LLM gateway — the single choke point for every LLM call.
  * Containers authenticate with a short-lived run token; provider API keys
@@ -226,6 +279,117 @@ export function createGatewayApp(): Express {
         outputTokens: result.outputTokens,
         model: result.model,
       });
+    }
+  );
+
+  /**
+   * Anthropic-compatible /v1/messages — the standard endpoint opencode (and any
+   * off-the-shelf Anthropic client) calls. Same choke point: run-token auth,
+   * spend cap, metering, LLM_CALL events. Transparently proxies to Anthropic
+   * (streaming or not), so tools/tool_use flow through untouched, and meters
+   * from the reported usage. Provider API keys never leave this process.
+   */
+  app.post(
+    "/v1/messages",
+    (req: GatewayRequest, res: Response, next) => {
+      const header = req.headers.authorization;
+      const token =
+        (header?.startsWith("Bearer ") ? header.slice(7) : undefined) ??
+        (typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : undefined);
+      const ctx = token ? resolveRunToken(token) : null;
+      if (!ctx) {
+        res.status(401).json({ type: "error", error: { type: "authentication_error", message: "Invalid or expired run token." } });
+        return;
+      }
+      req.runCtx = ctx;
+      next();
+    },
+    async (req: GatewayRequest, res: Response) => {
+      const ctx = req.runCtx as RunTokenContext;
+      checkRateLimit(ctx.runId);
+      await assertSpendCapNotExceeded(ctx.tenantId);
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const model = typeof body.model === "string" ? body.model.replace(/^anthropic\//, "") : "";
+      if (!model) {
+        res.status(400).json({ type: "error", error: { type: "invalid_request_error", message: "model is required." } });
+        return;
+      }
+      if (!config.ANTHROPIC_API_KEY) {
+        res.status(502).json({ type: "error", error: { type: "api_error", message: "ANTHROPIC_API_KEY is not configured." } });
+        return;
+      }
+
+      const pricing = config.LLM_OVERRIDE === "ollama" ? null : await resolvePricing(model);
+      if (pricing && !pricing.known && config.BILLING_ENFORCE_QUOTAS) {
+        res.status(422).json({ type: "error", error: { type: "invalid_request_error", message: `Unknown model "${model}".` } });
+        return;
+      }
+
+      const startedAt = Date.now();
+      const upstream = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "x-api-key": config.ANTHROPIC_API_KEY,
+          "anthropic-version": "2023-06-01",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ ...body, model }),
+      });
+
+      const finish = async (inputTokens: number, outputTokens: number) => {
+        await meterLlmCall(ctx, { model, inputTokens, outputTokens, durationMs: Date.now() - startedAt, pricing });
+      };
+
+      const wantsStream = body.stream === true;
+      if (!upstream.ok || !upstream.body) {
+        const text = await upstream.text().catch(() => "");
+        res.status(upstream.status || 502).type(upstream.headers.get("content-type") ?? "application/json").send(text);
+        return;
+      }
+
+      if (!wantsStream) {
+        const data = (await upstream.json()) as { usage?: { input_tokens?: number; output_tokens?: number } };
+        await finish(data.usage?.input_tokens ?? 0, data.usage?.output_tokens ?? 0);
+        res.json(data);
+        return;
+      }
+
+      // Streaming: pipe SSE straight through, sniffing usage for metering.
+      res.status(upstream.status);
+      res.setHeader("content-type", upstream.headers.get("content-type") ?? "text/event-stream");
+      res.setHeader("cache-control", "no-cache");
+      let inputTokens = 0;
+      let outputTokens = 0;
+      let buf = "";
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = decoder.decode(value, { stream: true });
+          res.write(chunk);
+          buf += chunk;
+          let nl: number;
+          while ((nl = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line.startsWith("data:")) continue;
+            try {
+              const evt = JSON.parse(line.slice(5).trim());
+              if (evt?.message?.usage?.input_tokens) inputTokens = evt.message.usage.input_tokens;
+              if (evt?.usage?.output_tokens) outputTokens = evt.usage.output_tokens;
+              if (evt?.usage?.input_tokens) inputTokens = evt.usage.input_tokens;
+            } catch {
+              /* non-JSON keepalive line */
+            }
+          }
+        }
+      } finally {
+        res.end();
+        await finish(inputTokens, outputTokens).catch((err) => logger.warn({ err }, "stream meter failed"));
+      }
     }
   );
 
