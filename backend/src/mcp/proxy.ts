@@ -10,6 +10,7 @@ import { allowedToolsOf, getAccessToken, isMcpServer, mcpBaseUrlOf, mcpTokenOf }
 import { executeRemoteTool } from "./tools";
 import { flattenToolResult, McpClient } from "./client";
 import { executeDelegation } from "../queue/delegation";
+import { refreshActivepiecesToken } from "../integrations/activepieces/refresh";
 
 const CallSchema = z.object({
   server: z.string().min(1),
@@ -123,8 +124,25 @@ export function mountMcpProxy(app: Express): void {
         let success = false;
         let resultBytes = 0;
         try {
-          const client = new McpClient({ url, token: mcpTokenOf(server) });
-          const raw = await client.toolsCall(body.tool, body.args);
+          let raw: unknown;
+          try {
+            const client = new McpClient({ url, token: mcpTokenOf(server) });
+            raw = await client.toolsCall(body.tool, body.args);
+          } catch (err) {
+            // Activepieces MCP tokens expire — on a 401, self-heal by re-minting
+            // once and retrying, so agent tool calls don't break over time.
+            if (
+              err instanceof HttpError &&
+              err.code === "MCP_UNAUTHORIZED" &&
+              server.name === "activepieces"
+            ) {
+              const fresh = await refreshActivepiecesToken(server);
+              if (!fresh) throw err;
+              raw = await new McpClient({ url, token: fresh }).toolsCall(body.tool, body.args);
+            } else {
+              throw err;
+            }
+          }
           const result = flattenToolResult(raw);
           success = true;
           const json = JSON.stringify(result ?? null);
