@@ -373,6 +373,32 @@ export const phase2Api = {
   },
 }
 
+/* ---------- Activepieces engine: per-tenant dedicated instance ---------- */
+
+export type ApProvisionStatus = 'NONE' | 'PENDING' | 'RUNNING' | 'ERROR' | 'STOPPED'
+
+export interface ApProvisionState {
+  status: ApProvisionStatus
+  toolsCount: number
+  baseUrl?: string
+  lastError?: string
+}
+
+export const activepiecesProvisionApi = {
+  /** Kicks off (or re-triggers) the background boot pipeline. Returns 202. */
+  provision(workspaceId: string): Promise<{ status: ApProvisionStatus }> {
+    return request(
+      `/api/workspaces/${workspaceId}/integrations/activepieces/provision`,
+      { method: 'POST' },
+    )
+  },
+  status(workspaceId: string): Promise<ApProvisionState> {
+    return request(
+      `/api/workspaces/${workspaceId}/integrations/activepieces/status`,
+    )
+  },
+}
+
 /* ---------- App Connectors: native catalog (720+ apps) ---------- */
 
 export type ConnectorAuthType =

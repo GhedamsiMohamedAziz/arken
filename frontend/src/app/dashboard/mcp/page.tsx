@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useSearchParams } from 'next/navigation'
 import {
+  ArrowRightIcon,
   ArrowsClockwiseIcon,
   CheckCircleIcon,
   CircleNotchIcon,
@@ -11,6 +12,7 @@ import {
   GithubLogoIcon,
   GlobeIcon,
   GoogleLogoIcon,
+  LightningIcon,
   SlackLogoIcon,
   LinkIcon,
   MagnifyingGlassIcon,
@@ -76,9 +78,11 @@ import {
 } from '@/components/ui/tooltip'
 import { Reveal } from '@/components/reveal'
 import {
+  activepiecesProvisionApi,
   connectorsApi,
   phase2Api,
   platformApi,
+  type ApProvisionState,
   type Connector,
   type ConnectorAuthType,
   type MCPServer,
@@ -156,6 +160,7 @@ function formatRelative(iso: string): string {
 
 export default function McpPage() {
   const searchParams = useSearchParams()
+  const [tab, setTab] = useState('servers')
   const [workspaces, setWorkspaces] = useState<Workspace[] | null>(null)
   const [workspaceId, setWorkspaceId] = useState('')
   const [servers, setServers] = useState<MCPServer[] | null>(null)
@@ -383,13 +388,21 @@ export default function McpPage() {
         </p>
       </div>
 
-      <Tabs defaultValue="servers" className="w-full gap-6">
+      <Tabs value={tab} onValueChange={setTab} className="w-full gap-6">
         <TabsList data-reveal>
           <TabsTrigger value="servers">MCP Servers</TabsTrigger>
           <TabsTrigger value="connectors">App Connectors (720+)</TabsTrigger>
         </TabsList>
 
         <TabsContent value="servers" className="space-y-6">
+      <div data-reveal>
+        <ActivepiecesEngineCard
+          key={workspaceId}
+          workspaceId={workspaceId}
+          onViewConnectors={() => setTab('connectors')}
+        />
+      </div>
+
       <div data-reveal className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h2 className="text-lg font-semibold tracking-tight">MCP servers</h2>
@@ -1043,6 +1056,207 @@ export default function McpPage() {
         </AlertDialogContent>
       </AlertDialog>
     </Reveal>
+  )
+}
+
+/* ---------------------------------------------------------------------------
+ * Activepieces automation engine — dedicated, self-hosted instance per workspace.
+ * Arken provisions and boots the container on demand; this card surfaces its
+ * lifecycle (none → booting → running / error) and lets an admin (re)trigger it.
+ * ------------------------------------------------------------------------ */
+
+function ActivepiecesEngineCard({
+  workspaceId,
+  onViewConnectors,
+}: {
+  workspaceId: string
+  onViewConnectors: () => void
+}) {
+  const [state, setState] = useState<ApProvisionState | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const refresh = useCallback(async (): Promise<ApProvisionState | null> => {
+    if (!workspaceId) return null
+    // All setState below runs after an await, so the effect that calls this
+    // never sets state synchronously (avoids set-state-in-effect).
+    try {
+      const s = await activepiecesProvisionApi.status(workspaceId)
+      setState(s)
+      setError(null)
+      return s
+    } catch (err) {
+      setState(null)
+      setError(err instanceof Error ? err.message : 'Unable to load engine status.')
+      return null
+    }
+  }, [workspaceId])
+
+  // Fetch on mount and whenever the selected workspace changes. refresh() only
+  // ever sets state after an await, so this is not a synchronous cascade —
+  // the rule can't see through the async callback, hence the targeted disable.
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void refresh()
+  }, [refresh])
+
+  // Poll every 3s while the container is booting, capped at ~2min so a stuck
+  // boot doesn't poll forever. The dep is the status string, so refreshes that
+  // keep it PENDING don't restart the interval or reset the attempt counter.
+  const status = state?.status
+  useEffect(() => {
+    if (status !== 'PENDING') return
+    let attempts = 0
+    const MAX = 45 // 45 × 3s ≈ 135s
+    const timer = setInterval(async () => {
+      attempts += 1
+      const s = await refresh()
+      if (!s || s.status !== 'PENDING' || attempts >= MAX) clearInterval(timer)
+    }, 3_000)
+    return () => clearInterval(timer)
+  }, [status, refresh])
+
+  // Enable / Retry / Re-discover all POST provision (idempotent server-side).
+  async function trigger() {
+    if (!workspaceId) return
+    setBusy(true)
+    setError(null)
+    try {
+      const { status: next } = await activepiecesProvisionApi.provision(workspaceId)
+      setState((prev) => ({
+        status: next === 'RUNNING' ? 'RUNNING' : 'PENDING',
+        toolsCount: prev?.toolsCount ?? 0,
+        baseUrl: prev?.baseUrl,
+        lastError: undefined,
+      }))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to start the automation engine.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const running = status === 'RUNNING'
+  const pending = status === 'PENDING'
+  const errored = status === 'ERROR'
+  const toolsCount = state?.toolsCount ?? 0
+
+  return (
+    <div className="bg-card ring-foreground/10 relative overflow-hidden rounded-2xl p-5 ring-1">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        {/* Identity */}
+        <div className="flex min-w-0 items-start gap-3.5">
+          <div className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-amber-500/10 text-amber-600 dark:text-amber-400">
+            <LightningIcon className="size-5" weight="fill" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold tracking-tight">
+                Activepieces automation engine
+              </h3>
+              {running && (
+                <Badge className="border-0 bg-emerald-500/10 font-medium text-emerald-700 dark:text-emerald-400">
+                  <span className="size-1.5 rounded-full bg-current" />
+                  Running
+                </Badge>
+              )}
+              {pending && (
+                <Badge className="border-0 bg-amber-500/10 font-medium text-amber-700 dark:text-amber-400">
+                  <span className="size-1.5 animate-pulse rounded-full bg-current" />
+                  Booting
+                </Badge>
+              )}
+              {errored && (
+                <Badge className="border-0 bg-red-500/10 font-medium text-red-700 dark:text-red-400">
+                  <span className="size-1.5 rounded-full bg-current" />
+                  Error
+                </Badge>
+              )}
+              {status === 'STOPPED' && (
+                <Badge className="border-0 bg-zinc-500/10 font-medium text-zinc-600 dark:text-zinc-400">
+                  <span className="size-1.5 rounded-full bg-current" />
+                  Stopped
+                </Badge>
+              )}
+            </div>
+            <p className="text-muted-foreground mt-1 max-w-xl text-sm">
+              Runs a dedicated, self-hosted Activepieces instance for this workspace so
+              agents can execute 700+ app actions.
+            </p>
+
+            {/* Booting spinner line */}
+            {pending && (
+              <p className="text-muted-foreground mt-2 flex items-center gap-2 text-xs">
+                <CircleNotchIcon className="size-3.5 animate-spin" />
+                Booting the automation engine… (~1 min)
+              </p>
+            )}
+
+            {/* Running summary + link to connectors */}
+            {running && (
+              <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                  {toolsCount} tool{toolsCount === 1 ? '' : 's'} available
+                </span>
+                <button
+                  type="button"
+                  onClick={onViewConnectors}
+                  className="text-primary inline-flex items-center gap-1 font-medium hover:underline"
+                >
+                  Browse App Connectors
+                  <ArrowRightIcon className="size-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Error detail */}
+            {errored && state?.lastError && (
+              <p className="text-destructive mt-2 line-clamp-3 text-xs">
+                {state.lastError}
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Action */}
+        <div className="shrink-0">
+          {state === null && !error ? (
+            <Skeleton className="h-9 w-40 rounded-lg" />
+          ) : running ? (
+            <Button variant="outline" onClick={trigger} disabled={busy}>
+              {busy ? (
+                <CircleNotchIcon className="animate-spin" />
+              ) : (
+                <ArrowsClockwiseIcon />
+              )}
+              Re-discover
+            </Button>
+          ) : pending ? (
+            <Button variant="outline" disabled>
+              <CircleNotchIcon className="animate-spin" />
+              Booting…
+            </Button>
+          ) : errored ? (
+            <Button onClick={trigger} disabled={busy}>
+              {busy ? <CircleNotchIcon className="animate-spin" /> : <ArrowsClockwiseIcon />}
+              Retry
+            </Button>
+          ) : (
+            <Button onClick={trigger} disabled={busy || !workspaceId}>
+              {busy ? <CircleNotchIcon className="animate-spin" /> : <LightningIcon weight="fill" />}
+              Enable Activepieces
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {error && (
+        <Alert variant="destructive" className="mt-4">
+          <WarningCircleIcon />
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+    </div>
   )
 }
 
