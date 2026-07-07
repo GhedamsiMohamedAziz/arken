@@ -474,9 +474,23 @@ export const connectorsApi = {
   status(workspaceId: string): Promise<ConnectorsStatus> {
     return request(`/api/workspaces/${workspaceId}/connectors/status`)
   },
-  /** A deep-link that opens the tenant engine already logged in (no sign-in wall). */
-  connectUrl(workspaceId: string): Promise<{ url: string; authenticated: boolean }> {
-    return request(`/api/workspaces/${workspaceId}/connectors/connect-url`)
+  /**
+   * Deep-links into the tenant engine. `url` establishes the session (AP's
+   * /authenticate, lands on /flows); `connectionsUrl` drops straight on the
+   * app's connection page (works once the session exists).
+   */
+  connectUrl(
+    workspaceId: string,
+    piece?: string,
+    display?: string,
+  ): Promise<{ url: string; connectionsUrl: string; authenticated: boolean }> {
+    const qs = new URLSearchParams()
+    if (piece) qs.set('piece', piece)
+    if (display) qs.set('display', display)
+    const query = qs.toString()
+    return request(
+      `/api/workspaces/${workspaceId}/connectors/connect-url${query ? `?${query}` : ''}`,
+    )
   },
 }
 

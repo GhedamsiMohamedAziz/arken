@@ -1484,20 +1484,35 @@ function ConnectorDetail({
 }) {
   const engineReady = engine === 'RUNNING' && !!baseUrl
 
-  // Open the engine already logged in: pop a blank tab synchronously (so the
-  // browser doesn't block it), then point it at the authenticated deep-link
-  // from the backend. NB: window.open with 'noopener' returns null (you lose
-  // the handle), so we open without it and sever `opener` after navigating.
+  // Open the engine on this app's connection page. Pop a blank tab synchronously
+  // (so it isn't blocked), then navigate it. The first time this browser session
+  // opens the engine we go through AP's /authenticate (establishes the session,
+  // then lands on /flows); afterwards we jump straight to the app's connection
+  // page (session persists). NB: window.open with 'noopener' returns null, so we
+  // open without it and sever `opener` after navigating.
   function openEngine() {
     const tab = window.open('about:blank', '_blank')
+    const primedKey = `ap-session-primed-${workspaceId}`
+    let primed = false
+    try {
+      primed = sessionStorage.getItem(primedKey) === '1'
+    } catch {
+      /* sessionStorage unavailable */
+    }
     connectorsApi
-      .connectUrl(workspaceId)
-      .then(({ url }) => {
+      .connectUrl(workspaceId, connector.pieceName, connector.displayName)
+      .then(({ url, connectionsUrl }) => {
+        try {
+          sessionStorage.setItem(primedKey, '1')
+        } catch {
+          /* ignore */
+        }
+        const dest = primed && connectionsUrl ? connectionsUrl : url
         if (tab) {
           tab.opener = null
-          tab.location.href = url
+          tab.location.href = dest
         } else {
-          window.location.href = url
+          window.location.href = dest
         }
       })
       .catch(() => {

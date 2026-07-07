@@ -173,19 +173,36 @@ workspaceIntegrationsRouter.get(
     const server = await prisma.mCPServer.findFirst({
       where: { tenantId, workspaceId, name: ACTIVEPIECES_SERVER_NAME },
     });
+    // Optional piece to land directly on that app's connection page.
+    const piece = typeof req.query.piece === "string" ? req.query.piece : "";
+    const display = typeof req.query.display === "string" ? req.query.display : "";
+    const connectionsPath = row.projectId
+      ? `/projects/${row.projectId}/connections${
+          piece
+            ? `?pieceName=${encodeURIComponent(piece)}${
+                display ? `&displayName=${encodeURIComponent(display)}` : ""
+              }`
+            : ""
+        }`
+      : "";
+
     const sessionEnc = (server?.config as Record<string, unknown> | null)?.apSessionEnc;
     if (typeof sessionEnc !== "string") {
       // No stored session (engine still booting or provisioned before this
       // feature) — open the engine root; AP will ask the user to sign in.
-      return res.json({ url: base, authenticated: false });
+      return res.json({ url: base, connectionsUrl: base + connectionsPath, authenticated: false });
     }
     let session: string;
     try {
       session = decryptSecret(sessionEnc);
     } catch {
-      return res.json({ url: base, authenticated: false });
+      return res.json({ url: base, connectionsUrl: base + connectionsPath, authenticated: false });
     }
+    // AP's /authenticate persists the session then hard-redirects to /flows, so
+    // it can't drop the user straight on the connections page. `connectionsUrl`
+    // is the direct link that works once the session exists (persists ~1 week);
+    // the UI opens /authenticate the first time to establish it.
     const url = `${base}/authenticate?response=${encodeURIComponent(session)}`;
-    res.json({ url, authenticated: true });
+    res.json({ url, connectionsUrl: base + connectionsPath, authenticated: true });
   }
 );
