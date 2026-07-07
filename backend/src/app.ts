@@ -18,6 +18,7 @@ import {
 } from "./workflows/routes";
 import { mcpOAuthRouter, mcpServersRouter, workspaceMcpRouter } from "./mcp/routes";
 import { workspaceIntegrationsRouter } from "./integrations/activepieces/routes";
+import { connectorsRouter } from "./integrations/connectors/routes";
 import { executionTraceRouter, runTraceRouter } from "./trace/routes";
 import {
   hookIngressRouter,
@@ -88,6 +89,7 @@ export function createApp(): Express {
   app.use("/api/workflow-executions", executionTraceRouter);
   app.use("/api/workflow-executions", workflowExecutionsRouter);
   app.use("/api/mcp-servers", mcpServersRouter);
+  app.use("/api/connectors", connectorsRouter);
   // One callback pattern for every provider: /api/oauth/:provider/callback
   app.use("/api/oauth", mcpOAuthRouter);
   app.use("/api/mcp", mcpOAuthRouter); // legacy alias

@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useSearchParams } from 'next/navigation'
 import {
   ArrowsClockwiseIcon,
@@ -58,8 +58,16 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
   Tooltip,
   TooltipContent,
@@ -68,8 +76,11 @@ import {
 } from '@/components/ui/tooltip'
 import { Reveal } from '@/components/reveal'
 import {
+  connectorsApi,
   phase2Api,
   platformApi,
+  type Connector,
+  type ConnectorAuthType,
   type MCPServer,
   type MCPServerType,
   type Workspace,
@@ -365,9 +376,23 @@ export default function McpPage() {
 
   return (
     <Reveal className="space-y-6">
+      <div data-reveal>
+        <h1 className="text-2xl font-semibold tracking-tight">Integrations</h1>
+        <p className="text-muted-foreground mt-1 text-sm">
+          Connect the tools your agents can call — MCP servers and native app connectors
+        </p>
+      </div>
+
+      <Tabs defaultValue="servers" className="w-full gap-6">
+        <TabsList data-reveal>
+          <TabsTrigger value="servers">MCP Servers</TabsTrigger>
+          <TabsTrigger value="connectors">App Connectors (720+)</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="servers" className="space-y-6">
       <div data-reveal className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">MCP servers</h1>
+          <h2 className="text-lg font-semibold tracking-tight">MCP servers</h2>
           <p className="text-muted-foreground mt-1 text-sm">
             Tools your agents can call — remote connections are OAuth-only
           </p>
@@ -662,6 +687,12 @@ export default function McpPage() {
         </div>
         </TooltipProvider>
       )}
+        </TabsContent>
+
+        <TabsContent value="connectors">
+          <AppConnectorsSection />
+        </TabsContent>
+      </Tabs>
 
       {/* Add Activepieces dialog */}
       <Dialog open={apOpen} onOpenChange={setApOpen}>
@@ -1012,5 +1043,453 @@ export default function McpPage() {
         </AlertDialogContent>
       </AlertDialog>
     </Reveal>
+  )
+}
+
+/* ---------------------------------------------------------------------------
+ * App Connectors — native catalog of 720+ apps (served from a baked JSON).
+ * Browsing-only in v1: the cards/detail explain the auth each app needs, but
+ * actually connecting an app to run its actions is out of scope for now.
+ * ------------------------------------------------------------------------ */
+
+const CONNECTOR_PAGE_SIZE = 60
+
+const AUTH_LABEL: Record<ConnectorAuthType, string> = {
+  OAUTH2: 'OAuth2',
+  SECRET_TEXT: 'API key',
+  CUSTOM_AUTH: 'Custom',
+  BASIC_AUTH: 'Basic',
+  NONE: 'No auth',
+}
+
+const AUTH_BADGE: Record<ConnectorAuthType, string> = {
+  OAUTH2: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+  SECRET_TEXT: 'bg-blue-500/10 text-blue-700 dark:text-blue-400',
+  CUSTOM_AUTH: 'bg-violet-500/10 text-violet-700 dark:text-violet-400',
+  BASIC_AUTH: 'bg-amber-500/10 text-amber-700 dark:text-amber-400',
+  NONE: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400',
+}
+
+const AUTH_FILTERS: ConnectorAuthType[] = [
+  'OAUTH2',
+  'SECRET_TEXT',
+  'CUSTOM_AUTH',
+  'BASIC_AUTH',
+  'NONE',
+]
+
+function prettyCategory(raw: string): string {
+  return raw
+    .replaceAll('_', ' ')
+    .toLowerCase()
+    .replace(/\b\w/g, (m) => m.toUpperCase())
+}
+
+function initialsOf(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean)
+  const letters = parts.slice(0, 2).map((p) => p[0]).join('')
+  return letters.toUpperCase() || '?'
+}
+
+function authExplainer(c: Connector): string {
+  switch (c.authType) {
+    case 'OAUTH2':
+      return 'Connects via OAuth2 — you authorize Arken with the provider, no secrets are copied by hand.'
+    case 'SECRET_TEXT':
+      return 'Requires an API key or secret token generated in the app.'
+    case 'BASIC_AUTH':
+      return 'Requires a username and password (HTTP Basic auth).'
+    case 'CUSTOM_AUTH':
+      return 'Requires custom credentials specific to this app (for example an API key plus an account domain or region).'
+    case 'NONE':
+      return 'No authentication required — this app works without credentials.'
+  }
+}
+
+function ConnectorLogo({
+  connector,
+  size = 40,
+}: {
+  connector: Connector
+  size?: number
+}) {
+  const [failed, setFailed] = useState(false)
+  if (failed || !connector.logoUrl) {
+    return (
+      <div
+        className="bg-muted text-muted-foreground flex shrink-0 items-center justify-center rounded-lg font-semibold"
+        style={{ width: size, height: size, fontSize: Math.round(size * 0.36) }}
+        aria-hidden
+      >
+        {initialsOf(connector.displayName)}
+      </div>
+    )
+  }
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={connector.logoUrl}
+      alt=""
+      width={size}
+      height={size}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+      className="bg-background shrink-0 rounded-lg object-contain p-0.5 ring-1 ring-foreground/10"
+      style={{ width: size, height: size }}
+    />
+  )
+}
+
+function ConnectorCard({
+  connector,
+  onSelect,
+}: {
+  connector: Connector
+  onSelect: () => void
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className="bg-card ring-foreground/10 flex flex-col rounded-2xl p-4 text-left ring-1 transition-shadow hover:shadow-md focus-visible:ring-2 focus-visible:ring-primary/50"
+    >
+      <div className="flex items-start gap-3">
+        <ConnectorLogo connector={connector} size={40} />
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-sm font-semibold">{connector.displayName}</div>
+          <Badge className={cn('mt-1 border-0 text-[10px] font-medium', AUTH_BADGE[connector.authType])}>
+            {AUTH_LABEL[connector.authType]}
+          </Badge>
+        </div>
+      </div>
+      <p className="text-muted-foreground mt-3 line-clamp-2 min-h-[2rem] text-xs">
+        {connector.description || 'No description provided.'}
+      </p>
+      <div className="mt-3 flex flex-wrap items-center gap-1">
+        {connector.categories.slice(0, 2).map((cat) => (
+          <Badge key={cat} variant="secondary" className="text-[10px]">
+            {prettyCategory(cat)}
+          </Badge>
+        ))}
+        {connector.categories.length > 2 && (
+          <span className="text-muted-foreground px-1 text-[10px]">
+            +{connector.categories.length - 2}
+          </span>
+        )}
+      </div>
+      <div className="text-muted-foreground mt-3 border-t pt-2 text-[11px]">
+        {connector.actionCount} action{connector.actionCount === 1 ? '' : 's'} ·{' '}
+        {connector.triggerCount} trigger{connector.triggerCount === 1 ? '' : 's'}
+      </div>
+    </button>
+  )
+}
+
+function ConnectorDetail({ connector }: { connector: Connector }) {
+  return (
+    <div className="space-y-6 px-4 pb-8">
+      <p className="text-muted-foreground text-sm">
+        {connector.description || 'No description provided.'}
+      </p>
+
+      {connector.categories.length > 0 && (
+        <div>
+          <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            Categories
+          </h4>
+          <div className="flex flex-wrap gap-1.5">
+            {connector.categories.map((cat) => (
+              <Badge key={cat} variant="secondary" className="text-[11px]">
+                {prettyCategory(cat)}
+              </Badge>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Connection block */}
+      <div className="ring-foreground/10 rounded-xl p-4 ring-1">
+        <h4 className="mb-2 flex items-center gap-2 text-sm font-semibold">
+          <LinkIcon className="size-4" />
+          Connection
+        </h4>
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge className={cn('border-0 font-medium', AUTH_BADGE[connector.authType])}>
+            {AUTH_LABEL[connector.authType]}
+          </Badge>
+        </div>
+        <p className="text-muted-foreground mt-2 text-xs">{authExplainer(connector)}</p>
+
+        {connector.authType === 'OAUTH2' && connector.oauth && (
+          <div className="mt-3 space-y-3">
+            <div>
+              <div className="text-muted-foreground mb-1 text-[11px] font-medium uppercase tracking-wide">
+                Scopes
+              </div>
+              {connector.oauth.scopes.length > 0 ? (
+                <div className="flex flex-wrap gap-1">
+                  {connector.oauth.scopes.map((scope) => (
+                    <span
+                      key={scope}
+                      className="bg-muted rounded-full px-2 py-0.5 font-mono text-[11px]"
+                    >
+                      {scope}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <span className="text-muted-foreground text-xs">
+                  Provider default scopes
+                </span>
+              )}
+            </div>
+            <dl className="space-y-1.5 text-[11px]">
+              <div className="flex flex-col gap-0.5">
+                <dt className="text-muted-foreground">Authorize URL</dt>
+                <dd className="font-mono break-all">{connector.oauth.authUrl}</dd>
+              </div>
+              <div className="flex flex-col gap-0.5">
+                <dt className="text-muted-foreground">Token URL</dt>
+                <dd className="font-mono break-all">{connector.oauth.tokenUrl}</dd>
+              </div>
+            </dl>
+          </div>
+        )}
+      </div>
+
+      {/* Counts */}
+      <div className="grid grid-cols-2 gap-3">
+        <div className="ring-foreground/10 rounded-xl p-3 text-center ring-1">
+          <div className="text-lg font-semibold">{connector.actionCount}</div>
+          <div className="text-muted-foreground text-xs">
+            action{connector.actionCount === 1 ? '' : 's'}
+          </div>
+        </div>
+        <div className="ring-foreground/10 rounded-xl p-3 text-center ring-1">
+          <div className="text-lg font-semibold">{connector.triggerCount}</div>
+          <div className="text-muted-foreground text-xs">
+            trigger{connector.triggerCount === 1 ? '' : 's'}
+          </div>
+        </div>
+      </div>
+
+      {/* Connect — honest "coming soon" (execution is out of scope in v1) */}
+      <div>
+        <Button className="w-full" disabled>
+          <PlugsConnectedIcon />
+          Connect — coming soon
+        </Button>
+        <p className="text-muted-foreground mt-2 text-center text-xs">
+          Browsing only for now. Actually connecting {connector.displayName} to run its{' '}
+          {connector.actionCount} action{connector.actionCount === 1 ? '' : 's'} is on the
+          roadmap.
+        </p>
+      </div>
+    </div>
+  )
+}
+
+function AppConnectorsSection() {
+  const [query, setQuery] = useState('')
+  const [debounced, setDebounced] = useState('')
+  const [category, setCategory] = useState('all')
+  const [authType, setAuthType] = useState('all')
+
+  const [items, setItems] = useState<Connector[] | null>(null)
+  const [total, setTotal] = useState(0)
+  const [categories, setCategories] = useState<string[]>([])
+  const [error, setError] = useState<string | null>(null)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [selected, setSelected] = useState<Connector | null>(null)
+
+  // Debounce the search input (300ms) before hitting the server.
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(query.trim()), 300)
+    return () => clearTimeout(timer)
+  }, [query])
+
+  const params = useMemo(
+    () => ({
+      q: debounced || undefined,
+      category: category === 'all' ? undefined : category,
+      authType: authType === 'all' ? undefined : (authType as ConnectorAuthType),
+    }),
+    [debounced, category, authType],
+  )
+
+  // Reload page 0 whenever a filter changes (resets the offset).
+  useEffect(() => {
+    let cancelled = false
+    const run = async () => {
+      setItems(null)
+      setError(null)
+      try {
+        const res = await connectorsApi.list({
+          ...params,
+          limit: CONNECTOR_PAGE_SIZE,
+          offset: 0,
+        })
+        if (cancelled) return
+        setItems(res.items)
+        setTotal(res.total)
+        if (res.categories.length > 0) setCategories(res.categories)
+      } catch (err) {
+        if (!cancelled)
+          setError(err instanceof Error ? err.message : 'Unable to load connectors.')
+      }
+    }
+    void run()
+    return () => {
+      cancelled = true
+    }
+  }, [params])
+
+  const loadMore = useCallback(async () => {
+    if (!items) return
+    setLoadingMore(true)
+    try {
+      const res = await connectorsApi.list({
+        ...params,
+        limit: CONNECTOR_PAGE_SIZE,
+        offset: items.length,
+      })
+      setItems((prev) => [...(prev ?? []), ...res.items])
+      setTotal(res.total)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load more apps.')
+    } finally {
+      setLoadingMore(false)
+    }
+  }, [items, params])
+
+  const hasMore = items !== null && items.length < total
+
+  return (
+    <div className="space-y-6">
+      {/* Toolbar */}
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative min-w-56 flex-1">
+          <MagnifyingGlassIcon className="text-muted-foreground absolute top-1/2 left-3 size-4 -translate-y-1/2" />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search 720+ apps…"
+            className="pl-9"
+            aria-label="Search app connectors"
+          />
+        </div>
+        <Select value={category} onValueChange={setCategory}>
+          <SelectTrigger className="w-48">
+            <SelectValue placeholder="Category" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All categories</SelectItem>
+            {categories.map((cat) => (
+              <SelectItem key={cat} value={cat}>
+                {prettyCategory(cat)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Select value={authType} onValueChange={setAuthType}>
+          <SelectTrigger className="w-40">
+            <SelectValue placeholder="Auth type" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All auth types</SelectItem>
+            {AUTH_FILTERS.map((t) => (
+              <SelectItem key={t} value={t}>
+                {AUTH_LABEL[t]}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      {items !== null && (
+        <div className="text-muted-foreground text-sm">
+          <span className="text-foreground font-semibold">{total}</span>{' '}
+          {total === 1 ? 'app' : 'apps'}
+          {(params.q || params.category || params.authType) && ' match your filters'}
+        </div>
+      )}
+
+      {error && (
+        <Alert variant="destructive">
+          <WarningCircleIcon />
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {/* Grid / states */}
+      {items === null ? (
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          {Array.from({ length: 8 }).map((_, i) => (
+            <Skeleton key={i} className="h-44 w-full rounded-2xl" />
+          ))}
+        </div>
+      ) : items.length === 0 ? (
+        <Card>
+          <CardContent className="flex min-h-56 flex-col items-center justify-center gap-1 text-center">
+            <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-2xl">
+              <MagnifyingGlassIcon className="size-6" />
+            </div>
+            <h3 className="mt-4 text-lg font-semibold">No apps match</h3>
+            <p className="text-muted-foreground max-w-sm text-sm">
+              Try a different search term, category or auth type.
+            </p>
+          </CardContent>
+        </Card>
+      ) : (
+        <>
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {items.map((connector) => (
+              <ConnectorCard
+                key={connector.name}
+                connector={connector}
+                onSelect={() => setSelected(connector)}
+              />
+            ))}
+          </div>
+          {hasMore && (
+            <div className="flex justify-center">
+              <Button variant="outline" onClick={loadMore} disabled={loadingMore}>
+                {loadingMore ? (
+                  <CircleNotchIcon className="animate-spin" />
+                ) : (
+                  <PlusIcon />
+                )}
+                Load more ({items.length} of {total})
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Detail sheet */}
+      <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
+        <SheetContent className="w-full overflow-y-auto sm:max-w-lg">
+          {selected && (
+            <>
+              <SheetHeader>
+                <div className="flex items-center gap-3 pr-8">
+                  <ConnectorLogo connector={selected} size={44} />
+                  <div className="min-w-0">
+                    <SheetTitle className="truncate text-base">
+                      {selected.displayName}
+                    </SheetTitle>
+                    <SheetDescription>
+                      {AUTH_LABEL[selected.authType]} · v{selected.version}
+                    </SheetDescription>
+                  </div>
+                </div>
+              </SheetHeader>
+              <ConnectorDetail connector={selected} />
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
+    </div>
   )
 }

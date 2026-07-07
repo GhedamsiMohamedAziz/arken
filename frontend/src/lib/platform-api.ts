@@ -373,6 +373,66 @@ export const phase2Api = {
   },
 }
 
+/* ---------- App Connectors: native catalog (720+ apps) ---------- */
+
+export type ConnectorAuthType =
+  | 'OAUTH2'
+  | 'SECRET_TEXT'
+  | 'CUSTOM_AUTH'
+  | 'BASIC_AUTH'
+  | 'NONE'
+
+export interface ConnectorOAuth {
+  authUrl: string
+  tokenUrl: string
+  scopes: string[]
+}
+
+export interface Connector {
+  name: string
+  pieceName: string
+  displayName: string
+  logoUrl: string
+  description: string
+  categories: string[]
+  authType: ConnectorAuthType
+  authOptions: string[]
+  oauth: ConnectorOAuth | null
+  actionCount: number
+  triggerCount: number
+  version: string
+}
+
+export interface ConnectorList {
+  items: Connector[]
+  total: number
+  categories: string[]
+}
+
+export const connectorsApi = {
+  list(
+    params: {
+      q?: string
+      category?: string
+      authType?: ConnectorAuthType
+      limit?: number
+      offset?: number
+    } = {},
+  ): Promise<ConnectorList> {
+    const qs = new URLSearchParams()
+    if (params.q) qs.set('q', params.q)
+    if (params.category) qs.set('category', params.category)
+    if (params.authType) qs.set('authType', params.authType)
+    if (params.limit !== undefined) qs.set('limit', String(params.limit))
+    if (params.offset !== undefined) qs.set('offset', String(params.offset))
+    const query = qs.toString()
+    return request(`/api/connectors${query ? `?${query}` : ''}`)
+  },
+  get(name: string): Promise<{ connector: Connector }> {
+    return request(`/api/connectors/${encodeURIComponent(name)}`)
+  },
+}
+
 /* ---------- Automations: hooks, schedules, trigger activity ---------- */
 
 export type TriggerType =
