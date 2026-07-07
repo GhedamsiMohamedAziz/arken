@@ -7,6 +7,7 @@ import { ensureActivepiecesServer } from "./service";
 import { ensureTenantInstance, apBaseUrl } from "./instance";
 import {
   ApEmailTakenError,
+  createPlatform,
   mintMcpToken,
   resolveProjectId,
   signIn,
@@ -85,6 +86,15 @@ export async function provisionTenantActivepieces(
       } else {
         throw err;
       }
+    }
+
+    // A fresh Community owner gets an ONBOARDING token with no project. Creating
+    // the platform+project is the one-shot that upgrades it to a USER token
+    // scoped to a real project (required to mint the MCP token). Idempotent
+    // enough for our flow: a re-provision that lands back here just creates a
+    // fresh platform on the tenant's own dedicated instance.
+    if (!auth.projectId) {
+      auth = await createPlatform({ baseUrl, jwt: auth.token, name: "Arken" });
     }
 
     const projectId = await resolveProjectId(baseUrl, auth.token, auth.projectId);

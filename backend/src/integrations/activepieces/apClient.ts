@@ -195,6 +195,34 @@ export async function signIn(args: {
 }
 
 /**
+ * Completes onboarding for a fresh Community owner. On CE a first sign-up
+ * returns an ONBOARDING token with no project (getPreferredPlatformId is always
+ * null); creating the platform+project via POST /platforms is the one-shot that
+ * returns a real USER token scoped to the new project. Must be called with the
+ * ONBOARDING token; it invalidates that token and returns { token, projectId }.
+ */
+export async function createPlatform(args: {
+  baseUrl: string;
+  jwt: string;
+  name: string;
+}): Promise<ApAuthResult> {
+  const { status, ok, body } = await apFetch(args.baseUrl, "/api/v1/platforms", {
+    method: "POST",
+    jwt: args.jwt,
+    body: { name: args.name },
+  });
+  if (!ok) {
+    const code = apErrorCode(body);
+    throw new HttpError(
+      502,
+      "AP_ONBOARDING_FAILED",
+      `Activepieces platform creation failed (HTTP ${status}${code ? `, ${code}` : ""}).`
+    );
+  }
+  return authOf(body);
+}
+
+/**
  * Resolves the project id to mint an MCP token for. Prefers the value carried by
  * the sign-in/up response (`hint`), falling back to GET /users/me.
  */
