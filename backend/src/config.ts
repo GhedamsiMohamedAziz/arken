@@ -44,6 +44,10 @@ const EnvSchema = z.object({
   RUN_DEFAULT_TIMEOUT_MS: int(600_000),
   RUN_MAX_TIMEOUT_MS: int(1_800_000),
   RUNTIME_IMAGE: z.string().default("opencode-runtime:latest"),
+  // Run agent tasks through the real opencode executor (with the Arken MCP
+  // bridge) instead of the built-in loop. run-task falls back to the built-in
+  // loop if opencode is unavailable.
+  AGENT_USE_OPENCODE: z.coerce.boolean().default(false),
   // Docker Engine endpoint. Unset (default) = local /var/run/docker.sock.
   // Set to tcp://localhost:2375 to go through the docker-socket-proxy
   // (docker compose --profile hardened) instead of the raw root socket.

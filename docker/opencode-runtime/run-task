@@ -252,9 +252,34 @@ async function toolRemoteCall(llm, action) {
 
 function invokeOpenCode(task) {
   return new Promise((resolve, reject) => {
+    // Write an opencode config that wires the Arken MCP bridge, so opencode can
+    // call the workspace's Activepieces/delegate tools (via the gateway proxy).
+    const cfgDir = `${process.env.HOME || "/tmp"}/.config/opencode`;
+    try {
+      fs.mkdirSync(cfgDir, { recursive: true });
+      fs.writeFileSync(
+        `${cfgDir}/opencode.json`,
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+          mcp: {
+            arken: {
+              type: "local",
+              command: ["node", "/usr/local/bin/arken-mcp-bridge.mjs"],
+              enabled: true,
+              environment: { ARKEN_GATEWAY: task.llm.baseUrl, ARKEN_TOKEN: task.llm.token },
+            },
+          },
+        })
+      );
+    } catch (e) {
+      log(`[opencode] could not write config: ${e.message}`);
+    }
+    // opencode wants provider/model; our agent models are bare (e.g.
+    // claude-sonnet-5) and served by the gateway's anthropic-compatible endpoint.
+    const model = task.agent.model.includes("/") ? task.agent.model : `anthropic/${task.agent.model}`;
     execFile(
       "opencode",
-      ["run", "--model", task.agent.model, task.task],
+      ["run", "--model", model, task.task],
       {
         cwd: WORKSPACE,
         timeout: Math.max(30_000, task.timeoutMs - 30_000),
@@ -265,6 +290,8 @@ function invokeOpenCode(task) {
           ANTHROPIC_API_KEY: task.llm.token,
           OPENAI_BASE_URL: task.llm.baseUrl,
           OPENAI_API_KEY: task.llm.token,
+          ARKEN_GATEWAY: task.llm.baseUrl,
+          ARKEN_TOKEN: task.llm.token,
           OPENCODE_SYSTEM_PROMPT: task.agent.systemPrompt,
         },
       },

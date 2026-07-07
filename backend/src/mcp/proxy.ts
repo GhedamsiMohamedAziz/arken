@@ -6,7 +6,7 @@ import { logger } from "../logger";
 import { HttpError, validateBody } from "../middleware/error";
 import { resolveRunToken, RunTokenContext } from "../llm/tokens";
 import { emit } from "../events/event.service";
-import { allowedToolsOf, getAccessToken, isMcpServer, mcpBaseUrlOf, mcpTokenOf } from "./mcp.service";
+import { allowedToolsOf, discoveredToolsOf, getAccessToken, isMcpServer, mcpBaseUrlOf, mcpTokenOf } from "./mcp.service";
 import { executeRemoteTool } from "./tools";
 import { flattenToolResult, McpClient } from "./client";
 import { executeDelegation } from "../queue/delegation";
@@ -202,6 +202,59 @@ export function mountMcpProxy(app: Express): void {
           },
         }).catch((err) => logger.warn({ err }, "tool call event emit failed"));
       }
+    }
+  );
+
+  /* Tool catalog for the in-container opencode bridge: the workspace's callable
+     remote tools (name + schema + owning server), so opencode can advertise them
+     and route each call back through /call. Filesystem is opencode-native. */
+  app.get(
+    "/internal/tools/v1/list",
+    (req: ProxyRequest, res: Response, next) => {
+      const header = req.headers.authorization;
+      const token = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
+      const ctx = token ? resolveRunToken(token) : null;
+      if (!ctx) {
+        res.status(401).json({ error: { code: "UNAUTHORIZED", message: "Invalid or expired run token." } });
+        return;
+      }
+      req.runCtx = ctx;
+      next();
+    },
+    async (req: ProxyRequest, res: Response) => {
+      const ctx = req.runCtx as RunTokenContext;
+      const servers = await prisma.mCPServer.findMany({
+        where: { tenantId: ctx.tenantId, workspaceId: ctx.workspaceId, enabled: true },
+      });
+      const tools: Array<{ name: string; description: string; inputSchema: unknown; server: string }> = [];
+      for (const s of servers) {
+        if (s.type === MCPServerType.FILESYSTEM) continue;
+        if (isMcpServer(s)) {
+          for (const t of discoveredToolsOf(s)) {
+            tools.push({
+              name: t.name,
+              description: t.description ?? "",
+              inputSchema: (t as { inputSchema?: unknown }).inputSchema ?? { type: "object" },
+              server: s.name,
+            });
+          }
+        } else {
+          for (const name of allowedToolsOf(s)) {
+            tools.push({ name, description: "", inputSchema: { type: "object" }, server: s.name });
+          }
+        }
+      }
+      tools.push({
+        name: "delegate_to_agent",
+        description: "Hand a sub-task to another agent (planner, developer, qa, reviewer, marketing).",
+        inputSchema: {
+          type: "object",
+          properties: { agentType: { type: "string" }, task: { type: "string" } },
+          required: ["agentType", "task"],
+        },
+        server: "platform",
+      });
+      res.json({ tools });
     }
   );
 }

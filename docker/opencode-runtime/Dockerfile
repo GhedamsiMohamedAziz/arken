@@ -26,6 +26,12 @@ RUN mkdir -p /workspace && chown agent:agent /workspace
 COPY run-task /usr/local/bin/run-task
 RUN chmod 0755 /usr/local/bin/run-task
 
+# Arken MCP bridge: exposes the workspace's Activepieces/delegate tools to
+# opencode by relaying MCP over stdio to the gateway proxy (keeps the container
+# egress-locked and tool-call events intact).
+COPY arken-mcp-bridge.mjs /usr/local/bin/arken-mcp-bridge.mjs
+RUN chmod 0755 /usr/local/bin/arken-mcp-bridge.mjs
+
 WORKDIR /workspace
 USER agent
 ENV HOME=/tmp

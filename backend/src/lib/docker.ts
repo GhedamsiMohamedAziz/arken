@@ -193,6 +193,7 @@ export async function createWorkspaceContainer(opts: {
       `USER_ID=${opts.userId}`,
       // Rootfs is read-only; give tools a writable HOME on the tmpfs.
       "HOME=/tmp",
+      ...(config.AGENT_USE_OPENCODE ? ["USE_OPENCODE=1"] : []),
     ],
     User: "1000:1000",
     WorkingDir: "/workspace",
