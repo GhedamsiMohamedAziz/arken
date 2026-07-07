@@ -140,16 +140,23 @@ export async function signUp(args: {
       firstName: args.firstName,
       lastName: args.lastName,
       trackEvents: false,
-      newsletter: false,
+      newsLetter: false,
     },
   });
 
   if (ok) return authOf(body);
 
   const code = apErrorCode(body);
-  // AP returns 409 (EXISTING_USER) — or occasionally a 4xx — once an owner
-  // exists. Treat any "already exists" signal as a switch to sign-in.
-  if (status === 409 || code === "EXISTING_USER" || code === "EMAIL_IS_NOT_VERIFIED") {
+  // Once an owner exists, AP closes sign-up: 409 EXISTING_USER for the same
+  // email, or INVITATION_ONLY_SIGN_UP for any new email. On a re-provision of
+  // an instance we already own, both mean "switch to sign-in with the stored
+  // service credentials".
+  if (
+    status === 409 ||
+    code === "EXISTING_USER" ||
+    code === "EMAIL_IS_NOT_VERIFIED" ||
+    code === "INVITATION_ONLY_SIGN_UP"
+  ) {
     throw new ApEmailTakenError();
   }
   throw new HttpError(
@@ -217,14 +224,15 @@ export async function mintMcpToken(args: {
   jwt: string;
   projectId: string;
 }): Promise<ApMcpToken> {
-  const path = `/api/v1/projects/${encodeURIComponent(args.projectId)}/mcp-server/token`;
+  // The AP web UI reads the project's MCP server (which carries its static
+  // `token`) via GET; the older POST /token route 404s on current images.
+  const path = `/api/v1/projects/${encodeURIComponent(args.projectId)}/mcp-server`;
   const { ok, body, status } = await apFetch(args.baseUrl, path, {
-    method: "POST",
+    method: "GET",
     jwt: args.jwt,
-    body: {},
   });
   if (!ok) {
-    throw new HttpError(502, "AP_MCP_TOKEN_FAILED", `Activepieces MCP token mint returned HTTP ${status}.`);
+    throw new HttpError(502, "AP_MCP_TOKEN_FAILED", `Activepieces MCP server lookup returned HTTP ${status}.`);
   }
   const envelope =
     body && typeof body === "object" && "data" in (body as Record<string, unknown>)
