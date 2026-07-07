@@ -32,6 +32,7 @@ export const DEFAULT_PRICING: Record<
   { provider: ProviderName; inPerMTok: number; outPerMTok: number }
 > = {
   "claude-sonnet-4-6": { provider: "anthropic", inPerMTok: 3, outPerMTok: 15 },
+  "claude-sonnet-5": { provider: "anthropic", inPerMTok: 3, outPerMTok: 15 },
   "claude-opus-4-8": { provider: "anthropic", inPerMTok: 15, outPerMTok: 75 },
   "claude-haiku-4-5": { provider: "anthropic", inPerMTok: 1, outPerMTok: 5 },
   "gpt-4o": { provider: "openai", inPerMTok: 2.5, outPerMTok: 10 },

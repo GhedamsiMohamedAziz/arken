@@ -7,7 +7,10 @@ export interface AgentTemplate {
   systemPrompt: string;
 }
 
-const DEFAULT_MODEL = "claude-sonnet-4-6";
+// sonnet-4-6 is too small to reliably emit tool calls — it fabricates tool
+// results (hallucinated "flow configured" answers) instead of calling the tool.
+// sonnet-5 calls tools honestly; it's the floor for agents that use the engine.
+const DEFAULT_MODEL = "claude-sonnet-5";
 
 export const AGENT_TEMPLATES: AgentTemplate[] = [
   {
