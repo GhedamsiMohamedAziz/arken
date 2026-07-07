@@ -7,6 +7,10 @@ import { createGatewayApp } from "./llm/gateway";
 import { seedModelPricing } from "./llm/pricing";
 import { initRunner, shutdownRunner } from "./queue/runner";
 import { startLocalScheduler, stopLocalScheduler } from "./triggerdev/scheduler";
+import {
+  startApprovalExpiryTicker,
+  stopApprovalExpiryTicker,
+} from "./services/approval.service";
 
 async function main(): Promise<void> {
   // Model catalog defaults (create-only — admin edits are never overwritten).
@@ -27,6 +31,7 @@ async function main(): Promise<void> {
 
   await initRunner();
   startLocalScheduler();
+  startApprovalExpiryTicker(); // B6: expires PENDING approvals past their 24h deadline
   logger.info("run queue initialized (reconciliation done, reaper armed)");
 
   let shuttingDown = false;
@@ -38,6 +43,7 @@ async function main(): Promise<void> {
     apiServer.close();
     gatewayServer.close();
     stopLocalScheduler();
+    stopApprovalExpiryTicker();
     await shutdownRunner(30_000);
     await prisma.$disconnect();
     process.exit(0);

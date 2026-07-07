@@ -17,6 +17,7 @@ import { notifyUser, notifyWorkspaceOwner } from "../services/notification.servi
 import { decryptSecret, encryptSecret } from "./crypto";
 import { providerFor } from "./oauth/github";
 import { TokenSet } from "./oauth/provider";
+import { McpClient, McpToolDef } from "./client";
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const REMOTE_TYPES = new Set<MCPServerType>([
@@ -77,12 +78,37 @@ const GitHubConfig = z
   .strict();
 const SlackConfig = z.object({ allowedTools: z.array(z.string()).min(1) }).strict();
 const GoogleConfig = z.object({ allowedTools: z.array(z.string()).min(1) }).strict();
+/**
+ * Metadata for a tool discovered from an MCP endpoint. Kept OUT of allowedTools
+ * (which stays a string[] of names for enforcement + the agent prompt) and
+ * stored under config.discoveredTools so descriptions/schemas survive.
+ */
+const DiscoveredTool = z.object({
+  name: z.string(),
+  description: z.string().default(""),
+  inputSchema: z.record(z.string(), z.unknown()).default({}),
+});
+export type DiscoveredToolMeta = z.infer<typeof DiscoveredTool>;
+
 const HttpConfig = z
   .object({
     baseUrl: z.string().url(),
-    allowedTools: z.array(z.string()).min(1),
+    // MCP-transport servers discover their tools later, so an empty list is
+    // valid at creation; plain "request" HTTP servers still pass ["request"].
+    allowedTools: z.array(z.string()).default([]),
+    // When true, baseUrl is a Streamable-HTTP MCP endpoint (JSON-RPC), not a
+    // plain REST base — tool calls go through the generic MCP client.
+    mcp: z.boolean().optional(),
+    // Optional discovery filter: comma-separated names and/or /regex/ patterns.
+    toolFilter: z.string().optional(),
+    // Populated by discovery; never sent by clients (bearer creds are rejected
+    // upstream, and tokenEnc is only written host-side by the module upsert).
+    discoveredTools: z.array(DiscoveredTool).optional(),
   })
-  .strict();
+  .strict()
+  .refine((c) => c.mcp === true || c.allowedTools.length > 0, {
+    message: "allowedTools must not be empty for a non-MCP HTTP server.",
+  });
 const BrowserConfig = z.object({ allowedTools: z.array(z.string()).min(1) }).strict();
 
 export function validateServerConfig(
@@ -118,6 +144,130 @@ export function allowedToolsOf(server: MCPServer): string[] {
   return Array.isArray(cfg.allowedTools) ? (cfg.allowedTools as string[]) : [];
 }
 
+/** True when this HTTP server speaks the MCP Streamable-HTTP transport. */
+export function isMcpServer(server: MCPServer): boolean {
+  return (
+    server.type === MCPServerType.HTTP &&
+    (server.config as { mcp?: unknown }).mcp === true
+  );
+}
+
+/** The MCP endpoint URL for an MCP HTTP server (config.baseUrl). */
+export function mcpBaseUrlOf(server: MCPServer): string | null {
+  const cfg = server.config as { baseUrl?: unknown };
+  return typeof cfg.baseUrl === "string" ? cfg.baseUrl : null;
+}
+
+/** Discovered tool metadata (name/description/inputSchema), if any. */
+export function discoveredToolsOf(server: MCPServer): DiscoveredToolMeta[] {
+  const cfg = server.config as { discoveredTools?: unknown };
+  const raw = Array.isArray(cfg.discoveredTools) ? cfg.discoveredTools : [];
+  return raw.filter(
+    (t): t is DiscoveredToolMeta => !!t && typeof (t as { name?: unknown }).name === "string"
+  );
+}
+
+/** Decrypts the bearer token stored (encrypted) under config.tokenEnc, if present. */
+export function mcpTokenOf(server: MCPServer): string | null {
+  const enc = (server.config as { tokenEnc?: unknown }).tokenEnc;
+  if (typeof enc !== "string" || enc.length === 0) return null;
+  try {
+    return decryptSecret(enc);
+  } catch {
+    return null;
+  }
+}
+
+/** config with any secret (tokenEnc) stripped, for API/UI responses. */
+function publicConfig(config: unknown): Record<string, unknown> {
+  const { tokenEnc: _drop, ...rest } = (config ?? {}) as Record<string, unknown>;
+  return rest;
+}
+
+/**
+ * Compiles config.toolFilter (comma-separated names and /regex/ patterns) into a
+ * predicate. No filter → everything passes. A bare word matches the tool name
+ * case-insensitively; `/.../` entries are treated as regular expressions.
+ */
+export function compileToolFilter(filter: string | undefined | null): (name: string) => boolean {
+  const parts = (filter ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return () => true;
+  const names = new Set<string>();
+  const regexes: RegExp[] = [];
+  for (const p of parts) {
+    const rx = p.match(/^\/(.*)\/([a-z]*)$/);
+    if (rx) {
+      try {
+        regexes.push(new RegExp(rx[1], rx[2] || "i"));
+      } catch {
+        // Ignore an invalid regex entry rather than failing the whole filter.
+      }
+    } else {
+      names.add(p.toLowerCase());
+    }
+  }
+  return (name: string) =>
+    names.has(name.toLowerCase()) || regexes.some((r) => r.test(name));
+}
+
+/**
+ * Discovers tools from an MCP HTTP server, applies config.toolFilter, and
+ * persists the result: allowedTools = filtered names (string[], for enforcement
+ * and the agent prompt) + config.discoveredTools = {name,description,inputSchema}.
+ */
+export async function discoverServerTools(
+  tenantId: string,
+  serverId: string
+): Promise<{ server: PublicMCPServer; tools: DiscoveredToolMeta[] }> {
+  const server = await getServer(tenantId, serverId);
+  if (!isMcpServer(server)) {
+    throw new HttpError(
+      422,
+      "VALIDATION_ERROR",
+      "Discovery is only available for HTTP servers with config.mcp = true."
+    );
+  }
+  const url = mcpBaseUrlOf(server);
+  if (!url) throw new HttpError(422, "VALIDATION_ERROR", "MCP server has no baseUrl.");
+
+  const client = new McpClient({ url, token: mcpTokenOf(server) });
+  let discovered: McpToolDef[];
+  try {
+    discovered = await client.toolsList();
+  } catch (err) {
+    logger.warn({ err, serverId }, "mcp discovery failed");
+    if (err instanceof HttpError) throw err;
+    throw new HttpError(502, "MCP_ERROR", "MCP discovery failed.");
+  }
+
+  const filter = compileToolFilter((server.config as { toolFilter?: string }).toolFilter);
+  const kept = discovered.filter((t) => filter(t.name));
+  const meta: DiscoveredToolMeta[] = kept.map((t) => ({
+    name: t.name,
+    description: t.description,
+    inputSchema: t.inputSchema,
+  }));
+
+  const nextConfig = {
+    ...(server.config as Record<string, unknown>),
+    allowedTools: meta.map((t) => t.name),
+    discoveredTools: meta,
+  };
+  const updated = await prisma.mCPServer.update({
+    where: { id: server.id },
+    data: { config: nextConfig as Prisma.InputJsonValue },
+    include: { connection: true },
+  });
+  logger.info(
+    { serverId, discovered: discovered.length, kept: meta.length },
+    "mcp tools discovered"
+  );
+  return { server: toPublicServer(updated), tools: meta };
+}
+
 /* ---------- Registry ---------- */
 
 export interface PublicMCPServer {
@@ -128,6 +278,8 @@ export interface PublicMCPServer {
   enabled: boolean;
   config: Record<string, unknown>;
   allowedTools: string[];
+  mcp: boolean;
+  discoveredTools: DiscoveredToolMeta[];
   connection: {
     status: MCPConnectionStatus | "LOCAL";
     scopes: string[];
@@ -147,8 +299,10 @@ export function toPublicServer(server: ServerWithConnection): PublicMCPServer {
     name: server.name,
     type: server.type,
     enabled: server.enabled,
-    config: server.config as Record<string, unknown>,
+    config: publicConfig(server.config),
     allowedTools: allowedToolsOf(server),
+    mcp: isMcpServer(server),
+    discoveredTools: discoveredToolsOf(server),
     connection: {
       status: local ? "LOCAL" : (server.connection?.status ?? MCPConnectionStatus.DISCONNECTED),
       scopes: server.connection?.scopes ?? [],

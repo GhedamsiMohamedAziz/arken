@@ -6,6 +6,7 @@ import { validateBody } from "../middleware/error";
 import {
   createServer,
   deleteServer,
+  discoverServerTools,
   handleOAuthCallback,
   listServers,
   renameServer,
@@ -75,6 +76,12 @@ mcpServersRouter.patch(
 
 mcpServersRouter.post("/:id/connect", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   res.json(await startConnect(req.auth!.tenantId, String(req.params.id)));
+});
+
+// Discover tools from an MCP-transport HTTP server (config.mcp === true).
+mcpServersRouter.post("/:id/discover", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
+  const { server, tools } = await discoverServerTools(req.auth!.tenantId, String(req.params.id));
+  res.json({ server, tools });
 });
 
 mcpServersRouter.post("/:id/enable", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {

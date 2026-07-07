@@ -6,8 +6,9 @@ import { logger } from "../logger";
 import { HttpError, validateBody } from "../middleware/error";
 import { resolveRunToken, RunTokenContext } from "../llm/tokens";
 import { emit } from "../events/event.service";
-import { allowedToolsOf, getAccessToken } from "./mcp.service";
+import { allowedToolsOf, getAccessToken, isMcpServer, mcpBaseUrlOf, mcpTokenOf } from "./mcp.service";
 import { executeRemoteTool } from "./tools";
+import { flattenToolResult, McpClient } from "./client";
 import { executeDelegation } from "../queue/delegation";
 
 const CallSchema = z.object({
@@ -111,6 +112,41 @@ export function mountMcpProxy(app: Express): void {
       }
       if (!allowedToolsOf(server).includes(body.tool)) {
         throw new HttpError(403, "TOOL_NOT_ALLOWED", `Tool "${body.tool}" is not in allowedTools.`);
+      }
+
+      /* MCP-transport HTTP servers: route the call through the generic MCP
+         client (JSON-RPC over Streamable HTTP). The discovered tool is already
+         known to be in allowedTools; the bearer token stays host-side. */
+      if (isMcpServer(server)) {
+        const url = mcpBaseUrlOf(server);
+        if (!url) throw new HttpError(422, "VALIDATION_ERROR", "MCP server has no baseUrl.");
+        let success = false;
+        let resultBytes = 0;
+        try {
+          const client = new McpClient({ url, token: mcpTokenOf(server) });
+          const raw = await client.toolsCall(body.tool, body.args);
+          const result = flattenToolResult(raw);
+          success = true;
+          const json = JSON.stringify(result ?? null);
+          resultBytes = json.length;
+          res.json({ result });
+        } finally {
+          await emit({
+            tenantId: ctx.tenantId,
+            workspaceId: ctx.workspaceId,
+            runId: ctx.runId,
+            type: RunEventType.TOOL_CALL,
+            payload: {
+              server: server.name,
+              tool: body.tool,
+              argsSummary: summarizeArgs(body.args),
+              success,
+              durationMs: Date.now() - startedAt,
+              resultBytes,
+            },
+          }).catch((err) => logger.warn({ err }, "tool call event emit failed"));
+        }
+        return;
       }
 
       const OAUTH_TYPES = new Set<MCPServerType>([

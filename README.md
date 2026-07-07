@@ -175,3 +175,94 @@ The two you must care about: `DATABASE_URL` and **`ANTHROPIC_API_KEY`**.
 - `opencode` is installed in the runtime image; `run-task` drives it when
   `USE_OPENCODE=1`, otherwise it uses the built-in executor (same stdio
   contract, LLM via the gateway, file/shell tools scoped to `/workspace`).
+
+## Activepieces integration (dynamic MCP client)
+
+Arken can attach **any** MCP server that speaks the Streamable-HTTP transport,
+discover its tools at runtime, and expose them to agents — no code change per
+provider. Activepieces is the reference integration.
+
+**How it works.** An MCP server is a normal `HTTP`-type `MCPServer` with
+`config.mcp = true` and `config.baseUrl` pointing at the transport endpoint
+(e.g. `http://localhost:8091/mcp`). A bearer token is stored **encrypted** in
+`config.tokenEnc` (AES-256-GCM, `mcp/crypto.ts`) and never leaves the host.
+Discovery (`POST /api/mcp-servers/:id/discover`, ADMIN) runs JSON-RPC
+`initialize → notifications/initialized → tools/list` (cursor-paginated, SSE or
+JSON responses both parsed) and stores the result in the existing JSON columns:
+`allowedTools` = discovered tool **names** (enforcement + agent prompt),
+`config.discoveredTools` = `{name, description, inputSchema}` for the UI and the
+agent's live-capabilities section. At run time the proxy routes a `tool_call`
+whose tool is in `allowedTools` through the generic MCP client (`mcp/client.ts`)
+via `tools/call`; everything else is unchanged. The client is dependency-free
+(plain fetch + JSON-RPC), honours `Mcp-Session-Id`, and times out at 15 s/call.
+
+**1. Run Activepieces locally** (official image, PGLITE, no external DB):
+
+```bash
+docker run -d --name activepieces -p 8091:80 \
+  -e AP_FRONTEND_URL=http://localhost:8091 \
+  -e AP_DB_TYPE=PGLITE -e AP_REDIS_TYPE=MEMORY \
+  -v ~/.activepieces:/root/.activepieces \
+  activepieces/activepieces:latest
+```
+
+Open <http://localhost:8091>, create the first (owner) account, and note the
+project you land in. (The REST API is under the `/api` prefix, e.g.
+`http://localhost:8091/api/v1/...`; the MCP transport is at `/mcp`.)
+
+**2. Generate an MCP token.** Sign in to get a user JWT, find your `projectId`
+(`GET /api/v1/users/me` or `GET /api/v1/projects`), then:
+
+```bash
+curl -s -X POST \
+  http://localhost:8091/api/v1/projects/<PROJECT_ID>/mcp-server/token \
+  -H "Authorization: Bearer <YOUR_AP_USER_JWT>" | jq -r .mcpToken
+```
+
+The response is `{ mcpServerUrl, mcpToken }`. Tokens expire — on a `401` during
+discovery or a tool call, Arken surfaces a clear error telling you to regenerate
+it via the same `POST /v1/projects/:projectId/mcp-server/token` call.
+
+> Note: on a fresh instance sign-up is open, but once the first user exists the
+> platform becomes **invitation-only** (`INVITATION_ONLY_SIGN_UP`). Create the
+> owner through the UI, not the API, then mint the token as above.
+
+**3. Connect it.** Either:
+
+- **UI** — Dashboard → MCP → **Add Activepieces**. Base URL is prefilled
+  (`http://localhost:8091`); paste the token (and optionally the project id and a
+  tool filter). Arken upserts the workspace's `activepieces` server and runs
+  discovery. Existing `HTTP` MCP cards also get a **Discover tools** button and
+  show discovered tools as chips with description tooltips.
+- **Endpoint** — `POST /api/workspaces/:id/integrations/activepieces` (ADMIN)
+  with `{ baseUrl?, token, projectId?, toolFilter?, discover? }`. Omitted fields
+  fall back to the `ACTIVEPIECES_*` env vars.
+
+**4. Configure via env** (all optional — see `backend/.env.example`):
+
+| Var | Purpose |
+| --- | --- |
+| `ACTIVEPIECES_BASE_URL` | Base URL; the MCP endpoint is `<base>/mcp`. |
+| `ACTIVEPIECES_MCP_TOKEN` | Bearer JWT; enables the live test suite and one-click connect defaults. |
+| `ACTIVEPIECES_PROJECT_ID` | Reference project id (for regeneration hints). |
+| `ACTIVEPIECES_TOOL_FILTER` | Discovery filter: comma-separated names and/or `/regex/` (e.g. `/^ap_research/, read`). |
+
+**Filtering tools.** `config.toolFilter` (or `ACTIVEPIECES_TOOL_FILTER`) is
+applied during discovery: a bare word matches a tool name case-insensitively,
+and `/pattern/flags` entries are regular expressions. Only matching tools land
+in `allowedTools`, so you can expose, say, read-only `ap_research_*` tools while
+hiding writes.
+
+**Extending to other MCP servers.** Nothing here is Activepieces-specific: create
+any `HTTP` server with `config.mcp = true` and a `baseUrl` ending in the
+transport path, click **Discover tools**, and the same client/proxy path serves
+it. For a bearer-authenticated server, store the token host-side (encrypted) —
+the Activepieces module (`integrations/activepieces/`) is the template.
+
+**Tests.** `backend/src/mcp/client.test.ts` and
+`backend/src/integrations/activepieces/service.test.ts` run against an in-process
+fixture MCP server (list across cursor pages, SSE framing, session id, bearer
+auth, `echo` execution, and the tool filter). The live blocks are
+`describe.skipIf(!process.env.ACTIVEPIECES_MCP_TOKEN)` — set
+`ACTIVEPIECES_MCP_TOKEN` (and optionally `ACTIVEPIECES_BASE_URL`) in
+`backend/.env` to exercise the real `:8091` endpoint.

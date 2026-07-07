@@ -322,6 +322,22 @@ async function runExecution(
       _sum: { inputTokens: true, outputTokens: true, costUsd: true },
     });
 
+    if (pausedForApproval) {
+      // Parked on a human approval: the execution stays WAITING_APPROVAL and
+      // approve/reject/expiry owns the next transition. Only refresh the
+      // running totals so the UI shows the cost so far.
+      await prisma.workflowExecution
+        .update({
+          where: { id: executionId },
+          data: {
+            totalInputTokens: totals._sum.inputTokens ?? 0,
+            totalOutputTokens: totals._sum.outputTokens ?? 0,
+            totalCostUsd: totals._sum.costUsd ?? new Prisma.Decimal(0),
+          },
+        })
+        .catch((err) => log.error({ err }, "failed to persist paused execution totals"));
+      log.info("workflow execution paused for approval (queue slot released)");
+    } else {
     await prisma.workflowExecution
       .update({
         where: { id: executionId },
@@ -355,7 +371,91 @@ async function runExecution(
     }
     cancelFlags.delete(executionId);
     log.info({ status: finalStatus }, "workflow execution finished");
+    }
   }
+}
+
+/* ---------- Approvals: pause / resume (B6) ----------
+ *
+ * Architecture choice (v1): an approval must be able to wait up to 24h, so the
+ * pause CANNOT hold a BullMQ slot (enqueueWork gives an execution exactly one
+ * slot for its whole closure). Instead the execution is CUT at the gated step:
+ * runExecution creates the Approval, flips the execution to WAITING_APPROVAL
+ * and returns — the closure ends and the slot is released. approve() re-enters
+ * through resumeExecution(), which enqueues a FRESH closure (same
+ * `workflow-execution:<id>` label, same one-slot semantics as createExecution)
+ * that skips the already-SUCCEEDED steps and rebuilds {{previous.output}} from
+ * the last one. reject()/expiry finalize through failWaitingExecution().
+ *
+ * Known v1 limitation: if the process dies between approve() and the resumed
+ * closure starting, the execution stays WAITING_APPROVAL (failOrphanWork only
+ * covers PENDING/RUNNING); re-approving is not possible but the approval row
+ * is APPROVED — an operator can re-trigger by restarting the workflow.
+ */
+
+/** Re-enqueues a WAITING_APPROVAL execution after its approval was granted. */
+export async function resumeExecution(executionId: string): Promise<void> {
+  const exec = await prisma.workflowExecution.findUnique({
+    where: { id: executionId },
+    select: { tenantId: true, status: true },
+  });
+  if (!exec || exec.status !== WorkflowExecutionStatus.WAITING_APPROVAL) return;
+  enqueueWork(exec.tenantId, `workflow-execution:${executionId}`, () =>
+    runExecution(executionId, { resume: true })
+  );
+}
+
+/**
+ * Finalizes a WAITING_APPROVAL execution as FAILED (approval rejected or
+ * expired). Mirrors the terminal path of runExecution's finally block:
+ * totals, trigger completion and owner notification.
+ */
+export async function failWaitingExecution(
+  executionId: string,
+  errorMessage: string
+): Promise<void> {
+  const exec = await prisma.workflowExecution.findUnique({
+    where: { id: executionId },
+    include: { workflow: { select: { name: true } } },
+  });
+  if (!exec || exec.status !== WorkflowExecutionStatus.WAITING_APPROVAL) return;
+
+  const totals = await prisma.run.aggregate({
+    where: { workflowExecutionId: executionId },
+    _sum: { inputTokens: true, outputTokens: true, costUsd: true },
+  });
+
+  const res = await prisma.workflowExecution.updateMany({
+    where: { id: executionId, status: WorkflowExecutionStatus.WAITING_APPROVAL },
+    data: {
+      status: WorkflowExecutionStatus.FAILED,
+      errorMessage,
+      failedStepOrder: exec.currentStepOrder,
+      currentStepOrder: null,
+      totalInputTokens: totals._sum.inputTokens ?? 0,
+      totalOutputTokens: totals._sum.outputTokens ?? 0,
+      totalCostUsd: totals._sum.costUsd ?? new Prisma.Decimal(0),
+      finishedAt: new Date(),
+    },
+  });
+  if (res.count === 0) return; // lost the race with a concurrent transition
+
+  if (exec.triggerRunId) {
+    await completeTriggerFromExecution(
+      exec.triggerRunId,
+      WorkflowExecutionStatus.FAILED,
+      errorMessage
+    ).catch(() => undefined);
+  }
+  await notifyWorkspaceOwner(
+    exec.workspaceId,
+    `Workflow "${exec.workflow.name}" failed`,
+    `Step ${exec.currentStepOrder ?? "?"}: ${errorMessage}`
+  );
+  logger.info(
+    { executionId, tenantId: exec.tenantId, errorMessage },
+    "waiting execution failed (approval rejected/expired)"
+  );
 }
 
 async function lastStepOutput(executionId: string): Promise<string> {

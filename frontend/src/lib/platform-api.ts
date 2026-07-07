@@ -166,12 +166,20 @@ export interface RunEvent {
   createdAt: string
 }
 
-export type ExecutionStatus = 'PENDING' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED'
+export type ExecutionStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'WAITING_APPROVAL'
+  | 'SUCCEEDED'
+  | 'FAILED'
+  | 'CANCELLED'
 
 export interface WorkflowStep {
   order: number
   agentType: AgentType | 'PLANNER' | 'REVIEWER'
   inputTemplate: string
+  /** Pauses the execution on this step until an admin approves it. */
+  requiresApproval?: boolean
 }
 
 export interface Workflow {
@@ -565,6 +573,54 @@ export function streamRunEvents(
     stopped = true
     controller.abort()
   }
+}
+
+/* ---------- Approvals: human-in-the-loop ---------- */
+
+export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED'
+
+export interface Approval {
+  id: string
+  workspaceId: string
+  kind: 'WORKFLOW_STEP'
+  status: ApprovalStatus
+  title: string
+  context: {
+    workflowId?: string
+    workflowName?: string
+    stepOrder?: number
+    agentType?: string
+    inputPreview?: string
+    [key: string]: unknown
+  }
+  decidedById: string | null
+  decidedByName: string | null
+  decidedAt: string | null
+  expiresAt: string
+  executionId: string | null
+  stepOrder: number | null
+  createdAt: string
+}
+
+export const approvalsApi = {
+  list(params: { status?: ApprovalStatus; limit?: number } = {}): Promise<{
+    approvals: Approval[]
+  }> {
+    const qs = new URLSearchParams()
+    if (params.status) qs.set('status', params.status)
+    if (params.limit) qs.set('limit', String(params.limit))
+    return request(`/api/approvals?${qs.toString()}`)
+  },
+  /** Lightweight badge count — safe to poll. */
+  countPending(): Promise<{ pending: number }> {
+    return request('/api/approvals/count')
+  },
+  approve(id: string): Promise<{ approval: Approval }> {
+    return request(`/api/approvals/${id}/approve`, { method: 'POST' })
+  },
+  reject(id: string): Promise<{ approval: Approval }> {
+    return request(`/api/approvals/${id}/reject`, { method: 'POST' })
+  },
 }
 
 /* ---------- Team: members + invitations ---------- */

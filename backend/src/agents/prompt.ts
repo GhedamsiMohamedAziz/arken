@@ -1,6 +1,8 @@
 import { Agent, AgentType, MCPConnectionStatus, MCPServerType } from "@prisma/client";
 import { prisma } from "../prisma";
-import { allowedToolsOf } from "../mcp/mcp.service";
+import { allowedToolsOf, discoveredToolsOf, isMcpServer } from "../mcp/mcp.service";
+
+const MAX_TOOL_DESC = 200;
 
 /**
  * Layered system prompt assembled at run time (before skills/tasks):
@@ -85,6 +87,9 @@ interface Capability {
   tools: string[];
   available: boolean;
   reason?: string; // why it is unavailable (only when available === false)
+  // For MCP servers with discovered tools: name → description, so the model
+  // knows what each dynamically discovered tool actually does.
+  toolDescriptions?: { name: string; description: string }[];
 }
 
 /** The tools actually usable by a run in this workspace, right now. */
@@ -113,13 +118,27 @@ export async function computeCapabilities(
     const remote = REMOTE_TYPES.has(s.type);
     const connected = s.connection?.status === MCPConnectionStatus.CONNECTED;
     const available = !remote || connected;
+    // MCP-transport servers expose dynamically discovered tools with rich
+    // descriptions — surface them (truncated) so the model can pick the right one.
+    const mcpTools = isMcpServer(s) ? discoveredToolsOf(s) : [];
     caps.push({
-      label: info.label,
+      label: mcpTools.length > 0 ? `${info.label} (MCP)` : info.label,
       purpose: info.purpose,
       server: s.name,
       tools: allowedToolsOf(s),
       available,
       ...(available ? {} : { reason: "not connected yet — the user must connect it in Arken › MCP" }),
+      ...(mcpTools.length > 0
+        ? {
+            toolDescriptions: mcpTools.map((t) => ({
+              name: t.name,
+              description:
+                t.description.length > MAX_TOOL_DESC
+                  ? `${t.description.slice(0, MAX_TOOL_DESC)}…`
+                  : t.description,
+            })),
+          }
+        : {}),
     });
   }
 
@@ -140,7 +159,16 @@ function renderCapabilities(caps: Capability[]): string {
     if (!c.available) {
       return `- ${c.label} — ${c.purpose}. UNAVAILABLE (${c.reason}); do not call it, and do not try to set it up yourself.`;
     }
-    return `- ${c.label} — ${c.purpose}. READY: call it with server="${c.server}", tools: ${tools}.`;
+    const head = `- ${c.label} — ${c.purpose}. READY: call it with server="${c.server}", tools: ${tools}.`;
+    // For discovered MCP tools, list each tool with its description so the model
+    // can match the task to the right tool by what it does.
+    if (c.toolDescriptions && c.toolDescriptions.length > 0) {
+      const detail = c.toolDescriptions
+        .map((t) => `    · ${t.name}${t.description ? ` — ${t.description}` : ""}`)
+        .join("\n");
+      return `${head}\n${detail}`;
+    }
+    return head;
   });
 
   // A concrete, ready-to-run example using this workspace's real server names so

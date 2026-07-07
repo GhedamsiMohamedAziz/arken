@@ -10,6 +10,8 @@ export interface StepInput {
   order: number;
   agentType: AgentType;
   inputTemplate: string;
+  /** B6: pause the execution on this step until an ADMIN+ approves. */
+  requiresApproval?: boolean;
 }
 
 export interface PublicWorkflow {
@@ -18,7 +20,12 @@ export interface PublicWorkflow {
   name: string;
   description: string | null;
   createdAt: string;
-  steps: Array<{ order: number; agentType: AgentType; inputTemplate: string }>;
+  steps: Array<{
+    order: number;
+    agentType: AgentType;
+    inputTemplate: string;
+    requiresApproval: boolean;
+  }>;
 }
 
 type WorkflowWithSteps = Workflow & { steps: WorkflowStep[] };
@@ -32,7 +39,12 @@ export function toPublicWorkflow(wf: WorkflowWithSteps): PublicWorkflow {
     createdAt: wf.createdAt.toISOString(),
     steps: [...wf.steps]
       .sort((a, b) => a.order - b.order)
-      .map((s) => ({ order: s.order, agentType: s.agentType, inputTemplate: s.inputTemplate })),
+      .map((s) => ({
+        order: s.order,
+        agentType: s.agentType,
+        inputTemplate: s.inputTemplate,
+        requiresApproval: s.requiresApproval,
+      })),
   };
 }
 
@@ -89,6 +101,7 @@ export async function createWorkflow(
             order: s.order,
             agentType: s.agentType,
             inputTemplate: s.inputTemplate,
+            requiresApproval: s.requiresApproval ?? false,
           })),
         },
       },

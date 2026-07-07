@@ -1,10 +1,12 @@
 'use client'
 
 import Link from 'next/link'
+import { useEffect, useState } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
 import {
   BroadcastIcon,
   CaretUpDownIcon,
+  SealCheckIcon,
   WebhooksLogoIcon,
   CoinsIcon,
   CubeIcon,
@@ -31,6 +33,7 @@ import {
   SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
+  SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarRail,
@@ -45,6 +48,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { useAuth } from '@/lib/auth'
+import { approvalsApi } from '@/lib/platform-api'
 
 const MAIN_NAV = [
   { label: 'Overview', href: '/dashboard', icon: HouseIcon },
@@ -54,6 +58,7 @@ const MAIN_NAV = [
   { label: 'Agents', href: '/dashboard/agents', icon: RobotIcon },
   { label: 'Runs', href: '/dashboard/runs', icon: ListChecksIcon },
   { label: 'Workflows', href: '/dashboard/workflows', icon: FlowArrowIcon },
+  { label: 'Approvals', href: '/dashboard/approvals', icon: SealCheckIcon },
   { label: 'Automations', href: '/dashboard/automations', icon: WebhooksLogoIcon },
   { label: 'MCP', href: '/dashboard/mcp', icon: PlugsConnectedIcon },
   { label: 'Billing & Usage', href: '/dashboard/costs', icon: CoinsIcon },
@@ -78,6 +83,27 @@ export function AppSidebar() {
   const pathname = usePathname()
   const router = useRouter()
   const { user, logout } = useAuth()
+  const [pendingApprovals, setPendingApprovals] = useState(0)
+
+  // Lightweight badge: polls the pending-approvals count every 30s.
+  useEffect(() => {
+    if (!user) return
+    let stopped = false
+    const tick = () => {
+      approvalsApi
+        .countPending()
+        .then(({ pending }) => {
+          if (!stopped) setPendingApprovals(pending)
+        })
+        .catch(() => undefined)
+    }
+    tick()
+    const timer = setInterval(tick, 30_000)
+    return () => {
+      stopped = true
+      clearInterval(timer)
+    }
+  }, [user])
 
   function handleLogout() {
     logout()
@@ -122,6 +148,11 @@ export function AppSidebar() {
                       <span>{item.label}</span>
                     </Link>
                   </SidebarMenuButton>
+                  {item.href === '/dashboard/approvals' && pendingApprovals > 0 && (
+                    <SidebarMenuBadge className="bg-primary/10 text-primary rounded-full">
+                      {pendingApprovals}
+                    </SidebarMenuBadge>
+                  )}
                 </SidebarMenuItem>
               ))}
             </SidebarMenu>

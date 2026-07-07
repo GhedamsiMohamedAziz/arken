@@ -13,8 +13,10 @@ import {
   GoogleLogoIcon,
   SlackLogoIcon,
   LinkIcon,
+  MagnifyingGlassIcon,
   PencilSimpleIcon,
   PlugsConnectedIcon,
+  PlugIcon,
   PlusIcon,
   TrashIcon,
   WarningCircleIcon,
@@ -58,6 +60,12 @@ import {
 } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { Reveal } from '@/components/reveal'
 import {
   phase2Api,
@@ -66,6 +74,7 @@ import {
   type MCPServerType,
   type Workspace,
 } from '@/lib/platform-api'
+import { mcpDiscoveryApi, type McpServerWithDiscovery } from '@/lib/mcp-discovery-api'
 import { cn } from '@/lib/utils'
 
 const TYPE_META: Record<MCPServerType, { icon: typeof GlobeIcon; hint: string }> = {
@@ -157,6 +166,18 @@ export default function McpPage() {
   const [renameTarget, setRenameTarget] = useState<MCPServer | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const [renameError, setRenameError] = useState<string | null>(null)
+
+  // MCP tool discovery
+  const [discovering, setDiscovering] = useState<string | null>(null)
+
+  // Add-Activepieces dialog
+  const [apOpen, setApOpen] = useState(false)
+  const [apBaseUrl, setApBaseUrl] = useState('http://localhost:8091')
+  const [apToken, setApToken] = useState('')
+  const [apProjectId, setApProjectId] = useState('')
+  const [apFilter, setApFilter] = useState('')
+  const [apCreating, setApCreating] = useState(false)
+  const [apError, setApError] = useState<string | null>(null)
 
   async function handleRename(e: FormEvent) {
     e.preventDefault()
@@ -267,6 +288,44 @@ export default function McpPage() {
     }
   }
 
+  async function handleDiscover(server: MCPServer) {
+    setDiscovering(server.id)
+    setError(null)
+    setNotice(null)
+    try {
+      const { tools } = await mcpDiscoveryApi.discover(server.id)
+      setNotice(`Discovered ${tools.length} tool${tools.length === 1 ? '' : 's'} on “${server.name}”.`)
+      await load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Tool discovery failed.')
+    } finally {
+      setDiscovering(null)
+    }
+  }
+
+  async function handleAddActivepieces(e: FormEvent) {
+    e.preventDefault()
+    setApError(null)
+    setApCreating(true)
+    try {
+      const { tools } = await mcpDiscoveryApi.addActivepieces(workspaceId, {
+        baseUrl: apBaseUrl.trim() || undefined,
+        token: apToken.trim(),
+        projectId: apProjectId.trim() || undefined,
+        toolFilter: apFilter.trim() || undefined,
+      })
+      setApOpen(false)
+      setApToken('')
+      setApProjectId('')
+      setNotice(`Activepieces connected — discovered ${tools.length} tool${tools.length === 1 ? '' : 's'}.`)
+      await load()
+    } catch (err) {
+      setApError(err instanceof Error ? err.message : 'Unable to connect Activepieces.')
+    } finally {
+      setApCreating(false)
+    }
+  }
+
   async function handleDelete() {
     if (!deleteTarget) return
     setPending(deleteTarget.id)
@@ -326,6 +385,14 @@ export default function McpPage() {
               ))}
             </SelectContent>
           </Select>
+          <Button
+            variant="outline"
+            onClick={() => setApOpen(true)}
+            disabled={!workspaceId}
+          >
+            <PlugIcon />
+            Add Activepieces
+          </Button>
           <Button onClick={() => setAddOpen(true)} disabled={!workspaceId}>
             <PlusIcon />
             Add server
@@ -400,6 +467,7 @@ export default function McpPage() {
           </CardContent>
         </Card>
       ) : (
+        <TooltipProvider>
         <div data-reveal className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {servers.map((server) => {
             const meta = TYPE_META[server.type]
@@ -503,28 +571,49 @@ export default function McpPage() {
                   </p>
                 )}
 
-                {/* Tools */}
-                <div className="mt-3 flex flex-1 flex-wrap content-start gap-1">
-                  {server.allowedTools.length === 0 ? (
-                    <span className="text-muted-foreground text-xs">No tools enabled</span>
-                  ) : (
-                    <>
-                      {server.allowedTools.slice(0, 6).map((tool) => (
-                        <span
-                          key={tool}
-                          className="bg-muted rounded-full px-2 py-0.5 font-mono text-[11px]"
-                        >
-                          {tool}
+                {/* Tools — discovered MCP tools get a description tooltip */}
+                {(() => {
+                  const ext = server as McpServerWithDiscovery
+                  const discovered = ext.discoveredTools ?? []
+                  const descOf = (name: string) =>
+                    discovered.find((d) => d.name === name)?.description ?? ''
+                  return (
+                    <div className="mt-3 flex flex-1 flex-wrap content-start gap-1">
+                      {server.allowedTools.length === 0 ? (
+                        <span className="text-muted-foreground text-xs">
+                          {ext.mcp ? 'No tools discovered yet' : 'No tools enabled'}
                         </span>
-                      ))}
-                      {server.allowedTools.length > 6 && (
-                        <span className="text-muted-foreground px-1 text-[11px]">
-                          +{server.allowedTools.length - 6}
-                        </span>
+                      ) : (
+                        <>
+                          {server.allowedTools.slice(0, 6).map((tool) => {
+                            const desc = descOf(tool)
+                            const chip = (
+                              <span
+                                key={tool}
+                                className="bg-muted rounded-full px-2 py-0.5 font-mono text-[11px]"
+                              >
+                                {tool}
+                              </span>
+                            )
+                            return desc ? (
+                              <Tooltip key={tool}>
+                                <TooltipTrigger asChild>{chip}</TooltipTrigger>
+                                <TooltipContent>{desc}</TooltipContent>
+                              </Tooltip>
+                            ) : (
+                              chip
+                            )
+                          })}
+                          {server.allowedTools.length > 6 && (
+                            <span className="text-muted-foreground px-1 text-[11px]">
+                              +{server.allowedTools.length - 6}
+                            </span>
+                          )}
+                        </>
                       )}
-                    </>
-                  )}
-                </div>
+                    </div>
+                  )
+                })()}
 
                 {/* Footer */}
                 <div className="mt-4 flex items-center justify-between border-t pt-3">
@@ -546,6 +635,20 @@ export default function McpPage() {
                       <CheckCircleIcon weight="fill" className="size-4" />
                       Ready for agents
                     </span>
+                  ) : server.type === 'HTTP' ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={pending !== null || discovering === server.id}
+                      onClick={() => handleDiscover(server)}
+                    >
+                      {discovering === server.id ? (
+                        <CircleNotchIcon className="animate-spin" />
+                      ) : (
+                        <MagnifyingGlassIcon />
+                      )}
+                      Discover tools
+                    </Button>
                   ) : (
                     <span className="text-muted-foreground flex items-center gap-1 text-xs">
                       <FolderIcon className="size-3.5" />
@@ -557,7 +660,92 @@ export default function McpPage() {
             )
           })}
         </div>
+        </TooltipProvider>
       )}
+
+      {/* Add Activepieces dialog */}
+      <Dialog open={apOpen} onOpenChange={setApOpen}>
+        <DialogContent>
+          <form onSubmit={handleAddActivepieces}>
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2.5">
+                <span className="bg-violet-500/10 text-violet-600 dark:text-violet-400 flex size-7 items-center justify-center rounded-lg">
+                  <PlugIcon className="size-4" weight="fill" />
+                </span>
+                Add Activepieces
+              </DialogTitle>
+              <DialogDescription>
+                Connects the workspace to an Activepieces MCP server and discovers its
+                tools. The token is encrypted at rest and never leaves the host.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-4 py-4">
+              {apError && (
+                <Alert variant="destructive">
+                  <WarningCircleIcon />
+                  <AlertDescription>{apError}</AlertDescription>
+                </Alert>
+              )}
+              <div className="space-y-2">
+                <Label htmlFor="ap-base">Base URL</Label>
+                <Input
+                  id="ap-base"
+                  type="url"
+                  value={apBaseUrl}
+                  onChange={(e) => setApBaseUrl(e.target.value)}
+                  placeholder="http://localhost:8091"
+                />
+                <p className="text-muted-foreground text-xs">
+                  The MCP endpoint is <span className="font-mono">&lt;base&gt;/mcp</span>.
+                </p>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="ap-token">MCP token</Label>
+                <Input
+                  id="ap-token"
+                  type="password"
+                  value={apToken}
+                  onChange={(e) => setApToken(e.target.value)}
+                  placeholder="Bearer JWT from /mcp-server/token"
+                  required
+                />
+                <p className="text-muted-foreground text-xs">
+                  POST /v1/projects/&lt;projectId&gt;/mcp-server/token in Activepieces.
+                </p>
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="ap-project">Project ID</Label>
+                  <Input
+                    id="ap-project"
+                    value={apProjectId}
+                    onChange={(e) => setApProjectId(e.target.value)}
+                    placeholder="optional"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="ap-filter">Tool filter</Label>
+                  <Input
+                    id="ap-filter"
+                    value={apFilter}
+                    onChange={(e) => setApFilter(e.target.value)}
+                    placeholder="/^ap_research/, read"
+                  />
+                </div>
+              </div>
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="ghost" onClick={() => setApOpen(false)} disabled={apCreating}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={apCreating || apToken.trim().length < 1}>
+                {apCreating && <CircleNotchIcon className="animate-spin" />}
+                Connect & discover
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       {/* Add dialog */}
       <Dialog open={addOpen} onOpenChange={setAddOpen}>

@@ -32,6 +32,8 @@ const CreateWorkflowSchema = z.object({
         order: z.number().int().min(1).max(config.WORKFLOW_MAX_STEPS),
         agentType: z.enum(AgentType),
         inputTemplate: z.string().trim().min(1).max(20_000),
+        // B6: human-in-the-loop gate. The current UI never sends it — default false.
+        requiresApproval: z.boolean().optional().default(false),
       })
     )
     .min(1)

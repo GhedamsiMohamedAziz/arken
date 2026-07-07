@@ -110,6 +110,16 @@ const EnvSchema = z.object({
   EMAIL_FROM: z.string().default("Arken <onboarding@resend.dev>"),
   // URL containers use to reach the gateway (host.docker.internal = the host)
   LLM_GATEWAY_URL: z.string().default("http://host.docker.internal:4001"),
+  // --- Activepieces MCP integration (all optional) ---
+  // Base URL of the Activepieces instance (the MCP endpoint is <BASE_URL>/mcp).
+  ACTIVEPIECES_BASE_URL: z.string().optional(),
+  // Bearer JWT from POST /v1/projects/:projectId/mcp-server/token. When set,
+  // the "Add Activepieces" flow / ensureActivepiecesServer can seed a server
+  // without the caller supplying a token, and live tests are enabled.
+  ACTIVEPIECES_MCP_TOKEN: z.string().optional(),
+  ACTIVEPIECES_PROJECT_ID: z.string().optional(),
+  // Optional discovery filter — comma-separated names and/or /regex/ patterns.
+  ACTIVEPIECES_TOOL_FILTER: z.string().optional(),
   CORS_ORIGINS: z.string().default("http://localhost:3000"),
   UPLOADS_DIR: z.string().default(join(__dirname, "..", "data", "uploads")),
   LOG_LEVEL: z.string().default("info"),

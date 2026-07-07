@@ -6,6 +6,7 @@ import { errorHandler } from "./middleware/error";
 import { authRouter } from "./routes/auth";
 import { teamRouter } from "./routes/team";
 import { notificationsRouter } from "./routes/notifications";
+import { approvalsRouter } from "./routes/approvals";
 import { workspacesRouter } from "./routes/workspaces";
 import { runsRouter } from "./routes/runs";
 import { costsRouter } from "./routes/costs";
@@ -16,6 +17,7 @@ import {
   workspaceWorkflowsRouter,
 } from "./workflows/routes";
 import { mcpOAuthRouter, mcpServersRouter, workspaceMcpRouter } from "./mcp/routes";
+import { workspaceIntegrationsRouter } from "./integrations/activepieces/routes";
 import { executionTraceRouter, runTraceRouter } from "./trace/routes";
 import {
   hookIngressRouter,
@@ -74,9 +76,11 @@ export function createApp(): Express {
   app.use("/api/auth", authRouter);
   app.use("/api/team", teamRouter);
   app.use("/api/notifications", notificationsRouter);
+  app.use("/api/approvals", approvalsRouter);
   app.use("/api/workspaces", workspacesRouter);
   app.use("/api/workspaces", workspaceWorkflowsRouter);
   app.use("/api/workspaces", workspaceMcpRouter);
+  app.use("/api/workspaces", workspaceIntegrationsRouter);
   app.use("/api/runs", runTraceRouter);
   app.use("/api/runs", runsRouter);
   app.use("/api/agents", agentsRouter);

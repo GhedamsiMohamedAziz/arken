@@ -1,6 +1,6 @@
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
-import type { RunStatus, WorkspaceStatus } from '@/lib/platform-api'
+import type { ExecutionStatus, RunStatus, WorkspaceStatus } from '@/lib/platform-api'
 
 const STYLES: Record<string, string> = {
   // Workspace
@@ -12,19 +12,24 @@ const STYLES: Record<string, string> = {
   // Runs & workflow executions
   QUEUED: 'bg-amber-500/10 text-amber-700 dark:text-amber-400',
   PENDING: 'bg-amber-500/10 text-amber-700 dark:text-amber-400',
+  WAITING_APPROVAL: 'bg-blue-500/10 text-blue-700 dark:text-blue-400',
   SUCCEEDED: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
   FAILED: 'bg-red-500/10 text-red-700 dark:text-red-400',
   TIMEOUT: 'bg-orange-500/10 text-orange-700 dark:text-orange-400',
   CANCELLED: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400',
 }
 
-const PULSE = new Set(['CREATING', 'QUEUED', 'RUNNING', 'PENDING'])
+const PULSE = new Set(['CREATING', 'QUEUED', 'RUNNING', 'PENDING', 'WAITING_APPROVAL'])
 
 export function StatusBadge({
   status,
 }: {
-  status: WorkspaceStatus | RunStatus | 'PENDING'
+  status: WorkspaceStatus | RunStatus | ExecutionStatus
 }) {
+  const label =
+    status === 'WAITING_APPROVAL'
+      ? 'Waiting approval'
+      : status.charAt(0) + status.slice(1).toLowerCase()
   return (
     <Badge className={cn('border-0 font-medium', STYLES[status])}>
       <span
@@ -33,7 +38,7 @@ export function StatusBadge({
           PULSE.has(status) && 'animate-pulse',
         )}
       />
-      {status.charAt(0) + status.slice(1).toLowerCase()}
+      {label}
     </Badge>
   )
 }
