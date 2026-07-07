@@ -13,6 +13,8 @@ const h = vi.hoisted(() => ({
   ensureActivepiecesServer: vi.fn(),
   prismaUpdate: vi.fn(),
   prismaFindUnique: vi.fn(),
+  mcpFindFirst: vi.fn(),
+  mcpUpdate: vi.fn(),
 }));
 
 vi.mock("./instance", () => ({
@@ -24,7 +26,10 @@ vi.mock("./service", () => ({
   ACTIVEPIECES_SERVER_NAME: "activepieces",
 }));
 vi.mock("../../prisma", () => ({
-  prisma: { tenantActivepieces: { update: h.prismaUpdate, findUnique: h.prismaFindUnique } },
+  prisma: {
+    tenantActivepieces: { update: h.prismaUpdate, findUnique: h.prismaFindUnique },
+    mCPServer: { findFirst: h.mcpFindFirst, update: h.mcpUpdate },
+  },
 }));
 vi.mock("../../mcp/crypto", () => ({
   encryptSecret: (s: string) => `enc:${s}`,
@@ -86,6 +91,10 @@ function mockInstance(url: string) {
 beforeEach(() => {
   vi.clearAllMocks();
   h.prismaUpdate.mockResolvedValue({});
+  // The workspace MCP server whose config JSON stores the encrypted owner
+  // session (apSessionEnc), persisted at the end of provisioning.
+  h.mcpFindFirst.mockResolvedValue({ id: "s1", config: {} });
+  h.mcpUpdate.mockResolvedValue({});
   h.ensureActivepiecesServer.mockResolvedValue({ server: { id: "s1" }, tools: [{ name: "a" }, { name: "b" }] });
 });
 

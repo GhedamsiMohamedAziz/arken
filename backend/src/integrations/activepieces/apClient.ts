@@ -49,7 +49,7 @@ function trimBase(baseUrl: string): string {
 }
 
 /** Low-level JSON fetch with a hard timeout. Returns parsed body + status. */
-async function apFetch(
+export async function apFetch(
   baseUrl: string,
   path: string,
   init: { method: string; jwt?: string; body?: unknown }

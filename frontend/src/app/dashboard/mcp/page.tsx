@@ -1475,14 +1475,134 @@ function ConnectorDetail({
   engine,
   baseUrl,
   workspaceId,
+  onConnected,
 }: {
   connector: Connector
   connected: boolean
   engine: ConnectorsStatus['engine']
   baseUrl?: string
   workspaceId: string
+  /** Re-fetch connection status after a successful OAuth connect. */
+  onConnected: () => Promise<unknown> | void
 }) {
   const engineReady = engine === 'RUNNING' && !!baseUrl
+
+  // One-click OAuth (OAUTH2 connectors) UI state.
+  const [oauthPending, setOauthPending] = useState(false)
+  const [oauthError, setOauthError] = useState<string | null>(null)
+  const [oauthNotice, setOauthNotice] = useState<string | null>(null)
+
+  // Sentinel: the user closed the popup before authorizing — a silent cancel,
+  // not an error worth surfacing.
+  const CANCELLED = 'arken-oauth-cancelled'
+
+  // OAUTH2 connectors authorize entirely inside Arken: pop a centered window on
+  // the provider, wait for `secrets.activepieces.com/redirect` to postMessage the
+  // `code` back, then hand it to the backend which creates the connection on the
+  // tenant engine (the PKCE verifier never leaves the server).
+  async function connectOAuth() {
+    setOauthError(null)
+    setOauthNotice(null)
+    setOauthPending(true)
+
+    // Open synchronously (as blank) so the browser treats it as user-initiated
+    // and doesn't block it; we navigate it to the authorize URL once we have it.
+    const w = 800
+    const h = 800
+    const left = window.screenX + Math.max(0, (window.outerWidth - w) / 2)
+    const top = window.screenY + Math.max(0, (window.outerHeight - h) / 2)
+    const popup = window.open(
+      'about:blank',
+      `arken-oauth-${connector.name}`,
+      `width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`,
+    )
+    if (!popup) {
+      setOauthPending(false)
+      setOauthError('Popup blocked. Allow popups for this site, then click Connect again.')
+      return
+    }
+
+    let settled = false
+    let listener: ((e: MessageEvent) => void) | null = null
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let closePoll: ReturnType<typeof setInterval> | null = null
+    const cleanup = () => {
+      if (listener) window.removeEventListener('message', listener)
+      if (timer) clearTimeout(timer)
+      if (closePoll) clearInterval(closePoll)
+      listener = null
+      timer = null
+      closePoll = null
+    }
+
+    try {
+      const { authorizationUrl, redirectUrl } = await connectorsApi.oauthAuthorizeUrl(
+        workspaceId,
+        connector.name,
+      )
+      const redirectOrigin = new URL(redirectUrl).origin
+
+      if (popup.closed) {
+        // Cancelled while we were fetching the authorize URL.
+        setOauthPending(false)
+        return
+      }
+      popup.location.href = authorizationUrl
+
+      const code = await new Promise<string>((resolve, reject) => {
+        listener = (e: MessageEvent) => {
+          if (e.origin !== redirectOrigin) return
+          const raw = (e.data as { code?: string } | null)?.code
+          if (!raw) return
+          settled = true
+          cleanup()
+          try {
+            popup.close()
+          } catch {
+            /* ignore */
+          }
+          resolve(decodeURIComponent(raw))
+        }
+        window.addEventListener('message', listener)
+
+        timer = setTimeout(() => {
+          if (settled) return
+          settled = true
+          cleanup()
+          try {
+            popup.close()
+          } catch {
+            /* ignore */
+          }
+          reject(new Error('Timed out waiting for authorization. Please try again.'))
+        }, 120_000)
+
+        closePoll = setInterval(() => {
+          if (settled) return
+          if (popup.closed) {
+            settled = true
+            cleanup()
+            reject(new Error(CANCELLED))
+          }
+        }, 500)
+      })
+
+      await connectorsApi.oauthComplete(workspaceId, connector.name, code)
+      await onConnected()
+      setOauthNotice(`${connector.displayName} connected.`)
+    } catch (err) {
+      cleanup()
+      if (err instanceof Error && err.message === CANCELLED) {
+        // Silent: user closed the popup without authorizing.
+      } else {
+        setOauthError(
+          err instanceof Error ? err.message : `Couldn't connect ${connector.displayName}.`,
+        )
+      }
+    } finally {
+      setOauthPending(false)
+    }
+  }
 
   // Open the engine on this app's connection page. Pop a blank tab synchronously
   // (so it isn't blocked), then navigate it. The first time this browser session
@@ -1600,19 +1720,57 @@ function ConnectorDetail({
       <div>
         {engineReady ? (
           <>
-            <Button
-              className="w-full"
-              variant={connected ? 'outline' : 'default'}
-              onClick={openEngine}
-            >
-              {connected ? <CheckCircleIcon weight="fill" /> : <PlugsConnectedIcon />}
-              {connected ? 'Manage connection' : 'Connect'}
-              <ArrowSquareOutIcon />
-            </Button>
-            <p className="text-muted-foreground mt-2 text-center text-xs">
-              Opens your workspace&apos;s automation engine in a new tab to{' '}
-              {connected ? 'manage' : 'authorize'} {connector.displayName}.
-            </p>
+            {/* OAUTH2 apps authorize in-app via a popup; everything else (and
+                managing an existing connection) deep-links into the engine. */}
+            {(() => {
+              const usePopup = connector.authType === 'OAUTH2' && !connected
+              return (
+                <>
+                  <Button
+                    className="w-full"
+                    variant={connected ? 'outline' : 'default'}
+                    disabled={oauthPending}
+                    onClick={usePopup ? connectOAuth : openEngine}
+                  >
+                    {oauthPending ? (
+                      <CircleNotchIcon className="animate-spin" />
+                    ) : connected ? (
+                      <CheckCircleIcon weight="fill" />
+                    ) : (
+                      <PlugsConnectedIcon />
+                    )}
+                    {oauthPending
+                      ? 'Waiting for authorization…'
+                      : connected
+                        ? 'Manage connection'
+                        : 'Connect'}
+                    {!usePopup && <ArrowSquareOutIcon />}
+                  </Button>
+                  <p className="text-muted-foreground mt-2 text-center text-xs">
+                    {usePopup
+                      ? `Authorize ${connector.displayName} in a secure popup — no need to leave Arken.`
+                      : `Opens your workspace's automation engine in a new tab to ${connected ? 'manage' : 'authorize'} ${connector.displayName}.`}
+                  </p>
+                  {oauthError && (
+                    <p className="text-destructive mt-2 text-center text-xs">
+                      {oauthError}{' '}
+                      <button
+                        type="button"
+                        className="underline underline-offset-2"
+                        onClick={openEngine}
+                      >
+                        Open in engine instead
+                      </button>
+                    </p>
+                  )}
+                  {oauthNotice && (
+                    <p className="mt-2 text-center text-xs text-emerald-600 dark:text-emerald-400">
+                      {oauthNotice}
+                    </p>
+                  )}
+                </>
+              )
+            })()}
           </>
         ) : (
           <>
@@ -1923,6 +2081,7 @@ function AppConnectorsSection({ workspaceId }: { workspaceId: string }) {
                 engine={engine}
                 baseUrl={baseUrl}
                 workspaceId={workspaceId}
+                onConnected={refreshStatus}
               />
             </>
           )}

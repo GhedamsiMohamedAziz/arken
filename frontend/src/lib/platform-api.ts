@@ -492,6 +492,34 @@ export const connectorsApi = {
       `/api/workspaces/${workspaceId}/connectors/connect-url${query ? `?${query}` : ''}`,
     )
   },
+  /**
+   * One-click OAuth (OAUTH2 connectors only). Returns the provider authorization
+   * URL to open in a popup, plus the redirect origin the popup posts `code` back
+   * from (`https://secrets.activepieces.com/redirect`). The PKCE code verifier
+   * stays server-side; the browser only relays the `code`.
+   */
+  oauthAuthorizeUrl(
+    workspaceId: string,
+    piece: string,
+  ): Promise<{ authorizationUrl: string; redirectUrl: string }> {
+    return request(
+      `/api/workspaces/${workspaceId}/connectors/${encodeURIComponent(piece)}/oauth-authorize-url`,
+    )
+  },
+  /**
+   * Completes the OAuth flow: exchanges the `code` relayed by the popup for a
+   * stored connection on the tenant engine. No secret ever reaches the browser.
+   */
+  oauthComplete(
+    workspaceId: string,
+    piece: string,
+    code: string,
+  ): Promise<{ connected: boolean; displayName: string }> {
+    return request(
+      `/api/workspaces/${workspaceId}/connectors/${encodeURIComponent(piece)}/oauth-complete`,
+      { method: 'POST', body: JSON.stringify({ code }) },
+    )
+  },
 }
 
 /* ---------- Automations: hooks, schedules, trigger activity ---------- */
