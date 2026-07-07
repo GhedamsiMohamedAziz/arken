@@ -126,12 +126,12 @@ export async function computeCapabilities(
     const isAp = s.name === "activepieces";
     caps.push({
       label: isAp
-        ? "Activepieces automation (700+ apps: Slack, Gmail, Notion, HubSpot, Stripe… — run any of them)"
+        ? "Activepieces (700+ app actions)"
         : mcpTools.length > 0
           ? `${info.label} (MCP)`
           : info.label,
       purpose: isAp
-        ? "execute actions on 700+ external apps via ap_run_action, and manage automation flows/connections"
+        ? "run actions on 700+ apps (Slack, Gmail, Notion…) via ap_run_action; ap_research_pieces finds the right app"
         : info.purpose,
       server: s.name,
       tools: allowedToolsOf(s),
@@ -163,16 +163,25 @@ export async function computeCapabilities(
 }
 
 function renderCapabilities(caps: Capability[]): string {
+  // A long tool list (e.g. Activepieces' 41) overwhelms a small model into
+  // treating the server as reference docs and hallucinating results instead of
+  // calling it. Cap what we show; the full set is still callable.
+  const MAX_TOOLS = 16;
+  const MAX_DESCS = 8;
   const lines = caps.map((c) => {
-    const tools = c.tools.length ? c.tools.join(", ") : "(no tools enabled)";
+    let tools: string;
+    if (!c.tools.length) tools = "(no tools enabled)";
+    else if (c.tools.length <= MAX_TOOLS) tools = c.tools.join(", ");
+    else tools = `${c.tools.slice(0, MAX_TOOLS).join(", ")} …and ${c.tools.length - MAX_TOOLS} more`;
     if (!c.available) {
       return `- ${c.label} — ${c.purpose}. UNAVAILABLE (${c.reason}); do not call it, and do not try to set it up yourself.`;
     }
     const head = `- ${c.label} — ${c.purpose}. READY: call it with server="${c.server}", tools: ${tools}.`;
-    // For discovered MCP tools, list each tool with its description so the model
-    // can match the task to the right tool by what it does.
+    // For discovered MCP tools, list a few with descriptions so the model can
+    // match the task to the right tool — capped to keep the prompt callable.
     if (c.toolDescriptions && c.toolDescriptions.length > 0) {
       const detail = c.toolDescriptions
+        .slice(0, MAX_DESCS)
         .map((t) => `    · ${t.name}${t.description ? ` — ${t.description}` : ""}`)
         .join("\n");
       return `${head}\n${detail}`;
@@ -183,8 +192,13 @@ function renderCapabilities(caps: Capability[]): string {
   // A concrete, ready-to-run example using this workspace's real server names so
   // the model copies the exact call instead of guessing a provider-branded name.
   const example = caps.find((c) => c.available && c.server !== "filesystem" && c.server !== "platform" && c.tools.length > 0);
+  // Prefer a simple, no-arg-ish tool for the example so the model copies an
+  // easy call (not a complex builder that happens to be first in the list).
+  const exampleTool = example
+    ? example.tools.find((t) => /research_pieces|list_|^list$|repos|channels/.test(t)) ?? example.tools[0]
+    : null;
   const exampleLine = example
-    ? `Example — to use ${example.label}, emit the action {"type":"tool_call","server":"${example.server}","tool":"${example.tools[0]}","args":{}}. Note the server name is "${example.server}", NOT "${example.label.toLowerCase()}".`
+    ? `Example — to use ${example.label}, emit the action {"type":"tool_call","server":"${example.server}","tool":"${exampleTool}","args":{}}. Note the server name is "${example.server}".`
     : null;
 
   return [
@@ -193,6 +207,11 @@ function renderCapabilities(caps: Capability[]): string {
     "the label you pass in the tool_call, and it may look nothing like the provider brand.",
     "Everything marked READY is already authenticated and connected: call it directly.",
     "NEVER try to 'connect', 'set up', or delegate to configure a READY tool — just call it.",
+    "CRITICAL: you have NOT used a tool until you EMIT a tool_call action and get its",
+    "result back on the next turn. NEVER write out what a tool 'returned' from your own",
+    "knowledge — inventing a tool result (e.g. describing an app's actions without calling",
+    "the tool) is a fabrication and a hard failure. When a task needs data a tool provides,",
+    "emit the tool_call and WAIT for the real result before answering.",
     "",
     ...lines,
     ...(exampleLine ? ["", exampleLine] : []),
