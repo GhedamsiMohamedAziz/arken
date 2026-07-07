@@ -2,8 +2,15 @@ import { Router, Response } from "express";
 import { Role } from "@prisma/client";
 import { z } from "zod";
 import { AuthedRequest, requireAuth, requireRole } from "../../middleware/auth";
-import { validateBody } from "../../middleware/error";
-import { ensureActivepiecesServer } from "./service";
+import { HttpError, validateBody } from "../../middleware/error";
+import { config } from "../../config";
+import { prisma } from "../../prisma";
+import { logger } from "../../logger";
+import { getWorkspace } from "../../services/workspace.service";
+import { discoveredToolsOf } from "../../mcp/mcp.service";
+import { ensureActivepiecesServer, ACTIVEPIECES_SERVER_NAME } from "./service";
+import { provisionTenantActivepieces } from "./bootstrap";
+import { apBaseUrl } from "./instance";
 
 /**
  * Workspace-scoped Activepieces integration endpoint. Mounted alongside the
@@ -34,5 +41,80 @@ workspaceIntegrationsRouter.post(
       body
     );
     res.status(201).json({ server, tools });
+  }
+);
+
+/* ---------- Per-tenant provisioning (dedicated container) ------------------- */
+
+// Guards against firing a second provisioning pipeline for a tenant while one is
+// already running in this process.
+const inFlight = new Set<string>();
+
+async function toolsCountFor(tenantId: string, workspaceId: string): Promise<number> {
+  const server = await prisma.mCPServer.findFirst({
+    where: { tenantId, workspaceId, name: ACTIVEPIECES_SERVER_NAME },
+  });
+  return server ? discoveredToolsOf(server).length : 0;
+}
+
+/**
+ * POST /api/workspaces/:id/integrations/activepieces/provision  (ADMIN)
+ *
+ * Kicks off the (slow: container boot) provisioning pipeline in the background
+ * and returns 202 immediately with the current status. Poll the status endpoint
+ * for progress. No secrets are ever returned.
+ */
+workspaceIntegrationsRouter.post(
+  "/:id/integrations/activepieces/provision",
+  requireRole(Role.ADMIN),
+  async (req: AuthedRequest, res: Response) => {
+    if (!config.activepiecesProvisionEnabled) {
+      throw new HttpError(
+        503,
+        "AP_PROVISION_DISABLED",
+        "Activepieces provisioning is disabled (set ACTIVEPIECES_PROVISION_ENABLED=true)."
+      );
+    }
+    const tenantId = req.auth!.tenantId;
+    const workspaceId = String(req.params.id);
+    // Validates tenant ownership of the workspace (throws 404 otherwise).
+    await getWorkspace(tenantId, workspaceId);
+
+    const existing = await prisma.tenantActivepieces.findUnique({ where: { tenantId } });
+
+    if (!inFlight.has(tenantId)) {
+      inFlight.add(tenantId);
+      void provisionTenantActivepieces(tenantId, workspaceId)
+        .catch((err) => logger.error({ err, tenantId }, "activepieces provisioning crashed"))
+        .finally(() => inFlight.delete(tenantId));
+    }
+
+    res.status(202).json({ status: existing?.status ?? "PENDING" });
+  }
+);
+
+/**
+ * GET /api/workspaces/:id/integrations/activepieces/status  (ADMIN)
+ * → { status, toolsCount, baseUrl?, lastError? }. No secrets.
+ */
+workspaceIntegrationsRouter.get(
+  "/:id/integrations/activepieces/status",
+  requireRole(Role.ADMIN),
+  async (req: AuthedRequest, res: Response) => {
+    const tenantId = req.auth!.tenantId;
+    const workspaceId = String(req.params.id);
+    await getWorkspace(tenantId, workspaceId);
+
+    const row = await prisma.tenantActivepieces.findUnique({ where: { tenantId } });
+    if (!row) {
+      res.json({ status: "NONE", toolsCount: 0 });
+      return;
+    }
+    res.json({
+      status: inFlight.has(tenantId) && row.status !== "RUNNING" ? "PENDING" : row.status,
+      toolsCount: await toolsCountFor(tenantId, workspaceId),
+      baseUrl: apBaseUrl(row.hostPort),
+      lastError: row.lastError ?? undefined,
+    });
   }
 );

@@ -101,6 +101,34 @@ enum Role {
   MEMBER
 }
 
+// Lifecycle of a tenant's dedicated Activepieces container.
+enum ApInstanceStatus {
+  PENDING
+  RUNNING
+  ERROR
+  STOPPED
+}
+
+// One dedicated Activepieces CE container per tenant (physical isolation — each
+// instance stays on the free tier because it holds a single project). Arken
+// provisions/bootstraps these on demand; secrets are encrypted at rest via the
+// same AES-256-GCM helper used for MCP tokens (src/mcp/crypto.ts).
+model TenantActivepieces {
+  id                 String           @id @default(cuid())
+  tenantId           String           @unique
+  containerId        String?
+  volumeName         String?
+  hostPort           Int
+  status             ApInstanceStatus @default(PENDING)
+  serviceEmail       String?
+  servicePasswordEnc String?
+  projectId          String?
+  mcpTokenEnc        String?
+  lastError          String?
+  createdAt          DateTime         @default(now())
+  updatedAt          DateTime         @updatedAt
+}
+
 // --- Billing (Phase 1: monetization) ---
 enum PlanTier {
   FREE

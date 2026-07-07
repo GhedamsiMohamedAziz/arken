@@ -120,6 +120,15 @@ const EnvSchema = z.object({
   ACTIVEPIECES_PROJECT_ID: z.string().optional(),
   // Optional discovery filter — comma-separated names and/or /regex/ patterns.
   ACTIVEPIECES_TOOL_FILTER: z.string().optional(),
+  // --- Activepieces per-tenant provisioning (dedicated container per tenant) ---
+  // Master switch for on-demand provisioning. Absent → enabled in dev, disabled
+  // in production (surfaced as config.activepiecesProvisionEnabled below).
+  ACTIVEPIECES_PROVISION_ENABLED: z.string().optional(),
+  // Docker image for the per-tenant instances (already cached locally).
+  ACTIVEPIECES_IMAGE: z.string().default("activepieces/activepieces:latest"),
+  // Inclusive host-port range Arken allocates instances from. Must NOT overlap
+  // the standalone AP on :8091.
+  ACTIVEPIECES_PORT_RANGE: z.string().default("8100-8199"),
   CORS_ORIGINS: z.string().default("http://localhost:3000"),
   UPLOADS_DIR: z.string().default(join(__dirname, "..", "data", "uploads")),
   LOG_LEVEL: z.string().default("info"),
@@ -141,6 +150,12 @@ export const config = {
     .filter(Boolean),
   triggerDevEnabled: Boolean(parsed.data.TRIGGER_SECRET_KEY),
   billingEnabled: Boolean(parsed.data.STRIPE_SECRET_KEY),
+  // On-demand AP provisioning: explicit env wins, otherwise on outside production.
+  activepiecesProvisionEnabled:
+    parsed.data.ACTIVEPIECES_PROVISION_ENABLED !== undefined
+      ? parsed.data.ACTIVEPIECES_PROVISION_ENABLED === "1" ||
+        parsed.data.ACTIVEPIECES_PROVISION_ENABLED === "true"
+      : parsed.data.NODE_ENV !== "production",
 };
 
 export type Config = typeof config;
