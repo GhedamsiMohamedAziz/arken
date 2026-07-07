@@ -1,4 +1,5 @@
 import {
+  ApprovalStatus,
   Prisma,
   Run,
   RunKind,
@@ -16,7 +17,10 @@ import { completeTriggerFromExecution } from "../triggerdev/ingest.service";
 import { renderTemplate } from "./template";
 import { ensureAgentForType, getWorkflow } from "./workflow.service";
 import { stopWorkspaceIfIdle } from "../services/workspace.service";
-import { notifyWorkspaceOwner } from "../services/notification.service";
+import {
+  notifyApprovalRequested,
+  notifyWorkspaceOwner,
+} from "../services/notification.service";
 
 export interface StepRunSummary {
   runId: string;
@@ -136,12 +140,20 @@ export async function createExecution(
   return { execution: toPublicExecution(exec), replayed: false };
 }
 
-async function runExecution(executionId: string): Promise<void> {
+const APPROVAL_TTL_MS = 24 * 60 * 60_000;
+
+async function runExecution(
+  executionId: string,
+  opts: { resume?: boolean } = {}
+): Promise<void> {
   const exec = await prisma.workflowExecution.findUnique({
     where: { id: executionId },
     include: { workflow: { include: { steps: true } } },
   });
-  if (!exec || exec.status !== WorkflowExecutionStatus.PENDING) return;
+  const expectedStatus = opts.resume
+    ? WorkflowExecutionStatus.WAITING_APPROVAL
+    : WorkflowExecutionStatus.PENDING;
+  if (!exec || exec.status !== expectedStatus) return;
 
   const log = logger.child({
     tenantId: exec.tenantId,
@@ -156,16 +168,34 @@ async function runExecution(executionId: string): Promise<void> {
   let output: string | null = null;
   let errorMessage: string | null = null;
   let failedStepOrder: number | null = null;
+  // Set when the execution parks on a human approval — the finally block must
+  // NOT finalize in that case; approve/reject/expiry owns the next transition.
+  let pausedForApproval = false;
 
   await prisma.workflowExecution.update({
     where: { id: executionId },
-    data: { status: WorkflowExecutionStatus.RUNNING, startedAt: new Date() },
+    data: {
+      status: WorkflowExecutionStatus.RUNNING,
+      ...(opts.resume ? {} : { startedAt: new Date() }),
+    },
   });
 
+  // On resume, steps already completed are skipped and the chained
+  // {{previous.output}} is rebuilt from the last succeeded step run.
+  const doneOrders = new Set<number>();
+  if (opts.resume) {
+    const doneRuns = await prisma.run.findMany({
+      where: { workflowExecutionId: executionId, status: RunStatus.SUCCEEDED },
+      select: { stepOrder: true },
+    });
+    for (const r of doneRuns) if (r.stepOrder !== null) doneOrders.add(r.stepOrder);
+  }
+
   try {
-    let previousOutput = "";
+    let previousOutput = opts.resume ? await lastStepOutput(executionId) : "";
 
     for (const step of steps) {
+      if (doneOrders.has(step.order)) continue;
       if (cancelFlags.has(executionId)) {
         finalStatus = WorkflowExecutionStatus.CANCELLED;
         errorMessage = "Cancelled by user.";
@@ -190,6 +220,54 @@ async function runExecution(executionId: string): Promise<void> {
         input: exec.input,
         previousOutput,
       });
+
+      // Human-in-the-loop gate (B6): park the execution until an ADMIN+ decides.
+      if (step.requiresApproval) {
+        const decided = await prisma.approval.findFirst({
+          where: {
+            executionId,
+            stepOrder: step.order,
+            status: { in: [ApprovalStatus.PENDING, ApprovalStatus.APPROVED] },
+          },
+          orderBy: { createdAt: "desc" },
+        });
+        if (decided?.status !== ApprovalStatus.APPROVED) {
+          if (!decided) {
+            const approval = await prisma.approval.create({
+              data: {
+                tenantId: exec.tenantId,
+                workspaceId: exec.workspaceId,
+                title: `Approve step ${step.order} of workflow "${exec.workflow.name}"`,
+                context: {
+                  workflowId: exec.workflowId,
+                  workflowName: exec.workflow.name,
+                  stepOrder: step.order,
+                  agentType: step.agentType,
+                  inputPreview: rendered.slice(0, 500),
+                },
+                expiresAt: new Date(Date.now() + APPROVAL_TTL_MS),
+                executionId,
+                stepOrder: step.order,
+              },
+            });
+            await notifyApprovalRequested(
+              exec.workspaceId,
+              approval.title,
+              `Workflow "${exec.workflow.name}" is paused and waiting for approval of step ${step.order} (${step.agentType}). It expires in 24 hours.`
+            );
+            log.info({ approvalId: approval.id, stepOrder: step.order }, "approval requested");
+          }
+          pausedForApproval = true;
+          await prisma.workflowExecution.update({
+            where: { id: executionId },
+            data: {
+              status: WorkflowExecutionStatus.WAITING_APPROVAL,
+              currentStepOrder: step.order,
+            },
+          });
+          return; // slot released; approve/reject/expiry drives what happens next
+        }
+      }
 
       const run = await prisma.run.create({
         data: {

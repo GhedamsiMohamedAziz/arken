@@ -53,6 +53,7 @@ enum RunEventType {
 enum WorkflowExecutionStatus {
   PENDING
   RUNNING
+  WAITING_APPROVAL
   SUCCEEDED
   FAILED
   CANCELLED
@@ -392,11 +393,15 @@ model Workflow {
 }
 
 model WorkflowStep {
-  id            String    @id @default(cuid())
-  workflowId    String
-  order         Int
-  agentType     AgentType
-  inputTemplate String    @db.Text
+  id               String    @id @default(cuid())
+  workflowId       String
+  order            Int
+  agentType        AgentType
+  inputTemplate    String    @db.Text
+  // Human-in-the-loop gate (B6): the execution pauses (WAITING_APPROVAL) before
+  // this step until an ADMIN+ approves it. Exposed in the create API; the
+  // current UI never sends it, so it defaults to false.
+  requiresApproval Boolean   @default(false)
 
   workflow Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
 
@@ -537,6 +542,42 @@ model WebhookEvent {
   id          String   @id
   type        String
   processedAt DateTime @default(now())
+}
+
+// --- Approvals (B6: human-in-the-loop) ---
+enum ApprovalKind {
+  WORKFLOW_STEP
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+// A pending human decision. v1 gates workflow steps: the execution sits in
+// WAITING_APPROVAL until an ADMIN+ approves (step resumes) or rejects /
+// the 24h expiry hits (execution FAILED).
+model Approval {
+  id            String         @id @default(cuid())
+  tenantId      String
+  workspaceId   String
+  kind          ApprovalKind   @default(WORKFLOW_STEP)
+  status        ApprovalStatus @default(PENDING)
+  title         String
+  context       Json // { workflowName, stepOrder, agentType, inputPreview, ... }
+  requestedById String?
+  decidedById   String?
+  decidedAt     DateTime?
+  expiresAt     DateTime
+  executionId   String?
+  stepOrder     Int?
+  createdAt     DateTime       @default(now())
+
+  @@index([tenantId, status])
+  @@index([executionId])
+  @@index([status, expiresAt])
 }
 
 // Model catalog + pricing — the DB source of truth for which LLM models agents

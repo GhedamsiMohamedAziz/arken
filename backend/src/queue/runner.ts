@@ -1,10 +1,9 @@
 import { randomUUID } from "crypto";
 import { DelayedError, Job, Queue, Worker } from "bullmq";
-import { RunStatus, WorkspaceStatus } from "@prisma/client";
+import { RunStatus, WorkflowExecutionStatus, WorkspaceStatus } from "@prisma/client";
 import { prisma } from "../prisma";
 import { config } from "../config";
 import { logger } from "../logger";
-import PQueue from "p-queue";
 import {
   execTask,
   gatewayUrlFor,
@@ -158,31 +157,139 @@ export function subscribeRunLogs(
   };
 }
 
-/* ---------- Concurrency: global queue + per-tenant semaphore ---------- */
+/* ---------- Durable queue (BullMQ) [B1] ----------
+ *
+ * One Redis-backed queue `runs` carries two job kinds:
+ *  - "run"  — a standalone run; payload { runId, tenantId, timeoutMs } with a
+ *    deterministic jobId (`run-<runId>` — BullMQ forbids ":" in custom ids)
+ *    so reconciliation can look it up.
+ *    Fully durable: a QUEUED run whose job is in Redis restarts on its own
+ *    after a backend restart.
+ *  - "work" — a workflow execution's whole multi-step body (one closure = one
+ *    slot, same semantics as before). Closures cannot be serialized, so the
+ *    body lives in `pendingWork`; a "work" job that survives a restart lost
+ *    its closure and is finalized explicitly (see failOrphanWork).
+ *
+ * Concurrency: the Worker's `concurrency` is the GLOBAL cap
+ * (GLOBAL_MAX_RUNS). The per-tenant cap (plan-based via concurrencyLimitFor,
+ * TENANT_MAX_RUNS otherwise) is a Redis counter checked when a job is picked
+ * up: no free tenant slot → the job is parked in the delayed set
+ * (moveToDelayed + DelayedError) and retried shortly, so one tenant can never
+ * occupy the whole global capacity.
+ */
 
-const queue = new PQueue({ concurrency: config.GLOBAL_MAX_RUNS });
+const QUEUE_NAME = "runs";
+const TENANT_ACTIVE_PREFIX = "arken:tenant-active:";
+const TENANT_RETRY_DELAY_MS = 2_000;
 
-const tenantActive = new Map<string, number>();
-const tenantWaiters = new Map<string, Array<() => void>>();
+type RunsJobData =
+  | { kind: "run"; runId: string; tenantId: string; timeoutMs: number }
+  | { kind: "work"; label: string; tenantId: string; workId: string };
 
-async function acquireTenantSlot(tenantId: string, limit: number): Promise<void> {
-  const active = tenantActive.get(tenantId) ?? 0;
-  if (active < limit) {
-    tenantActive.set(tenantId, active + 1);
-    return;
+const JOB_OPTS = {
+  attempts: 1,
+  removeOnComplete: { count: 1_000 },
+  removeOnFail: { count: 1_000 },
+} as const;
+
+/** Deterministic job id for a standalone run (no ":" — BullMQ forbids it). */
+const runJobId = (runId: string) => `run-${runId}`;
+
+let runsQueue: Queue<RunsJobData> | null = null;
+let runsWorker: Worker<RunsJobData> | null = null;
+
+function queue(): Queue<RunsJobData> {
+  if (!runsQueue) {
+    runsQueue = new Queue<RunsJobData>(QUEUE_NAME, { connection: bullConnection() });
   }
-  await new Promise<void>((resolve) => {
-    const waiters = tenantWaiters.get(tenantId) ?? [];
-    waiters.push(resolve);
-    tenantWaiters.set(tenantId, waiters);
-  });
-  tenantActive.set(tenantId, (tenantActive.get(tenantId) ?? 0) + 1);
+  return runsQueue;
 }
 
-function releaseTenantSlot(tenantId: string): void {
-  tenantActive.set(tenantId, Math.max(0, (tenantActive.get(tenantId) ?? 1) - 1));
-  const next = tenantWaiters.get(tenantId)?.shift();
-  if (next) next();
+/** In-process bodies of "work" jobs — keyed by workId, consumed exactly once. */
+const pendingWork = new Map<string, () => Promise<void>>();
+
+async function acquireTenantSlot(tenantId: string): Promise<boolean> {
+  const limit = await concurrencyLimitFor(tenantId);
+  const active = await bullConnection().incr(TENANT_ACTIVE_PREFIX + tenantId);
+  if (active > limit) {
+    await bullConnection().decr(TENANT_ACTIVE_PREFIX + tenantId);
+    return false;
+  }
+  return true;
+}
+
+async function releaseTenantSlot(tenantId: string): Promise<void> {
+  const left = await bullConnection().decr(TENANT_ACTIVE_PREFIX + tenantId);
+  if (left <= 0) await bullConnection().del(TENANT_ACTIVE_PREFIX + tenantId);
+}
+
+/** Slot counters are this process's live state: a crash leaks them, so they
+ *  are reset at boot (single-node worker; revisit for multi-node workers). */
+async function clearTenantSlots(): Promise<void> {
+  const conn = bullConnection();
+  let cursor = "0";
+  do {
+    const [next, keys] = await conn.scan(
+      cursor,
+      "MATCH",
+      `${TENANT_ACTIVE_PREFIX}*`,
+      "COUNT",
+      100
+    );
+    cursor = next;
+    if (keys.length > 0) await conn.del(...keys);
+  } while (cursor !== "0");
+}
+
+/** A "work" job that outlived its process (restart) has no closure left. Its
+ *  only producer is the workflow engine — finalize the execution PROPERLY
+ *  instead of leaving it RUNNING forever. Its child runs were already
+ *  finalized by reconcile() at boot. */
+async function failOrphanWork(label: string): Promise<void> {
+  const prefix = "workflow-execution:";
+  if (!label.startsWith(prefix)) {
+    logger.warn({ label }, "orphaned work job after restart (no recovery handler)");
+    return;
+  }
+  const executionId = label.slice(prefix.length);
+  const res = await prisma.workflowExecution.updateMany({
+    where: {
+      id: executionId,
+      status: { in: [WorkflowExecutionStatus.PENDING, WorkflowExecutionStatus.RUNNING] },
+    },
+    data: {
+      status: WorkflowExecutionStatus.FAILED,
+      errorMessage: "Workflow execution interrupted by backend restart.",
+      finishedAt: new Date(),
+    },
+  });
+  if (res.count > 0) {
+    logger.warn({ executionId }, "failed workflow execution interrupted by restart");
+  }
+}
+
+async function processJob(job: Job<RunsJobData>, token?: string): Promise<void> {
+  const { tenantId } = job.data;
+  if (!(await acquireTenantSlot(tenantId))) {
+    // Tenant at its concurrency cap — park the job and retry shortly.
+    await job.moveToDelayed(Date.now() + TENANT_RETRY_DELAY_MS, token);
+    throw new DelayedError();
+  }
+  try {
+    if (job.data.kind === "run") {
+      await execute(job.data.runId, job.data.timeoutMs);
+    } else {
+      const work = pendingWork.get(job.data.workId);
+      if (work) {
+        pendingWork.delete(job.data.workId);
+        await work();
+      } else {
+        await failOrphanWork(job.data.label);
+      }
+    }
+  } finally {
+    await releaseTenantSlot(tenantId);
+  }
 }
 
 /* ---------- Cancellation ---------- */
@@ -203,6 +310,11 @@ export async function requestCancel(runId: string): Promise<void> {
     },
   });
   if (updated.count > 0) {
+    // Best effort: drop the persisted job too (the worker would skip it anyway
+    // — execute() re-checks the status when the job is picked up).
+    await queue()
+      .remove(runJobId(runId))
+      .catch((err) => logger.debug({ err, runId }, "queued job removal failed"));
     finishLogs(runId, RunStatus.CANCELLED);
     return;
   }
@@ -306,6 +418,9 @@ async function execute(runId: string, timeoutMs: number): Promise<void> {
     // Layered prompt: Arken context + role + live capabilities, before the
     // agent's own skills/instructions.
     const composedPrompt = await buildSystemPrompt(run.agent, run.tenantId, run.workspaceId);
+    // Plan-based runtime limits (B4) — run-task reads them from the task JSON
+    // instead of its hardcoded MAX_ROUNDS / COMMAND_TIMEOUT_MS constants.
+    const limits = await runtimeLimitsFor(run.tenantId);
     const task = JSON.stringify({
       runId,
       agent: {
@@ -315,6 +430,10 @@ async function execute(runId: string, timeoutMs: number): Promise<void> {
       },
       task: run.input,
       timeoutMs,
+      limits: {
+        maxRounds: limits.maxRounds,
+        commandTimeoutMs: limits.commandTimeoutMs,
+      },
       llm: { baseUrl: gatewayUrl, token },
     });
 
@@ -449,28 +568,31 @@ async function execute(runId: string, timeoutMs: number): Promise<void> {
 }
 
 /**
- * Schedules a unit of work under the concurrency model: the tenant slot is
- * acquired BEFORE the global slot so one tenant cannot occupy the whole
- * global queue while waiting on its own limit. A workflow execution passes
- * its entire multi-step body as one unit — it holds exactly one slot.
+ * Schedules a unit of work under the concurrency model (global cap + per-
+ * tenant limiter, both enforced by the worker). A workflow execution passes
+ * its entire multi-step body as one unit — it holds exactly one slot. The
+ * closure itself is process-local; if the process dies before it runs, the
+ * surviving job is finalized by failOrphanWork.
  */
 export function enqueueWork(tenantId: string, label: string, work: () => Promise<void>): void {
-  void (async () => {
-    // Plan-based concurrency when enforcement is on; global default otherwise.
-    const limit = await concurrencyLimitFor(tenantId);
-    await acquireTenantSlot(tenantId, limit);
-    try {
-      await queue.add(work);
-    } catch (err) {
-      logger.error({ err, tenantId, label }, "queue execution failure");
-    } finally {
-      releaseTenantSlot(tenantId);
-    }
-  })();
+  const workId = randomUUID();
+  pendingWork.set(workId, work);
+  queue()
+    .add(label, { kind: "work", label, tenantId, workId }, JOB_OPTS)
+    .catch((err) => {
+      pendingWork.delete(workId);
+      logger.error({ err, tenantId, label }, "failed to enqueue work");
+    });
 }
 
 export function enqueueRun(runId: string, tenantId: string, timeoutMs: number): void {
-  enqueueWork(tenantId, `run:${runId}`, () => execute(runId, timeoutMs));
+  queue()
+    .add(
+      `run:${runId}`,
+      { kind: "run", runId, tenantId, timeoutMs },
+      { ...JOB_OPTS, jobId: runJobId(runId) }
+    )
+    .catch((err) => logger.error({ err, tenantId, runId }, "failed to enqueue run"));
 }
 
 /**
@@ -531,17 +653,76 @@ export async function reconcile(): Promise<void> {
     }
   }
 
-  // In-memory queue died with the previous process: fail interrupted runs.
-  const interrupted = await prisma.run.updateMany({
+  // The queue is durable now — only truly interrupted runs are finalized:
+  //  - QUEUED with a persisted BullMQ job → left alone, the worker restarts it
+  //    on its own.
+  //  - QUEUED without a job (workflow step / delegated child whose parent
+  //    closure died, or a lost enqueue) → RUN_FAILED, explicit reason.
+  //  - RUNNING → the exec's output stream died with the previous process and
+  //    Docker offers no re-attach for exec instances (the exec id + stream are
+  //    not recoverable), so a still-running run-task is an orphan: kill it and
+  //    fail the run PROPERLY with an explicit RUN_FAILED event (no more
+  //    silent hard-fail).
+  const active = await prisma.run.findMany({
     where: { status: { in: [RunStatus.QUEUED, RunStatus.RUNNING] } },
-    data: {
-      status: RunStatus.FAILED,
-      errorMessage: "Backend restarted during execution.",
-      finishedAt: new Date(),
-    },
+    include: { workspace: { select: { containerId: true } } },
   });
-  if (interrupted.count > 0) {
-    logger.warn({ count: interrupted.count }, "failed interrupted runs after restart");
+
+  for (const run of active) {
+    if (run.status === RunStatus.QUEUED) {
+      const job = await queue()
+        .getJob(runJobId(run.id))
+        .catch(() => null);
+      if (job) {
+        logger.info({ runId: run.id }, "reconciliation: queued run has a persisted job — kept");
+        continue;
+      }
+    }
+
+    if (run.status === RunStatus.RUNNING && run.workspace?.containerId) {
+      const state = await getContainerState(run.workspace.containerId).catch(() => null);
+      if (state?.running) {
+        await killExec(run.workspace.containerId, run.id).catch((err) =>
+          logger.warn({ err, runId: run.id }, "reconciliation: orphan exec kill failed")
+        );
+      }
+    }
+
+    const errorMessage =
+      run.status === RunStatus.RUNNING
+        ? "Run interrupted by backend restart."
+        : "Queued run lost by backend restart (no persisted job).";
+
+    try {
+      await emit({
+        tenantId: run.tenantId,
+        workspaceId: run.workspaceId,
+        runId: run.id,
+        type: RunEventType.RUN_FAILED,
+        payload: { reason: "INTERRUPTED", errorMessage },
+      });
+    } catch (err) {
+      logger.error({ err, runId: run.id }, "reconciliation: RUN_FAILED emit failed");
+    }
+    await prisma.run
+      .update({
+        where: { id: run.id },
+        data: {
+          status: RunStatus.FAILED,
+          errorMessage,
+          finishedAt: new Date(),
+          runTokenHash: null,
+        },
+      })
+      .catch((err) => logger.error({ err, runId: run.id }, "reconciliation: run update failed"));
+    if (run.triggerRunId) {
+      await completeTriggerFromRun(run.triggerRunId, RunStatus.FAILED, errorMessage).catch(
+        (err) => logger.warn({ err, runId: run.id }, "reconciliation: trigger completion failed")
+      );
+    }
+    await finishRunEvents(run.id);
+    finishLogs(run.id, RunStatus.FAILED);
+    logger.warn({ runId: run.id, from: run.status }, "reconciled interrupted run");
   }
 }
 
@@ -575,7 +756,21 @@ let reaperTimer: NodeJS.Timeout | null = null;
 let retentionTimer: NodeJS.Timeout | null = null;
 
 export async function initRunner(): Promise<void> {
+  // Order matters: slot counters + interrupted runs are reconciled BEFORE the
+  // worker starts pulling persisted jobs.
+  await clearTenantSlots().catch((err) => logger.warn({ err }, "tenant slot reset failed"));
   await reconcile();
+
+  runsWorker = new Worker<RunsJobData>(QUEUE_NAME, processJob, {
+    connection: bullConnection(),
+    concurrency: config.GLOBAL_MAX_RUNS,
+  });
+  runsWorker.on("failed", (job, err) => {
+    if (err instanceof DelayedError) return; // tenant limiter parked the job
+    logger.error({ err, jobId: job?.id, label: job?.name }, "runs queue job failed");
+  });
+  runsWorker.on("error", (err) => logger.warn({ err: err.message }, "runs worker error"));
+
   reaperTimer = setInterval(() => void reapIdleWorkspaces(), 5 * 60_000);
   reaperTimer.unref();
   // Nightly event-retention job [P1]
@@ -583,14 +778,23 @@ export async function initRunner(): Promise<void> {
   retentionTimer.unref();
 }
 
-/** Graceful shutdown: stop accepting work, wait ≤ maxWaitMs for active runs. */
+/** Graceful shutdown: stop accepting work, wait ≤ maxWaitMs for active runs.
+ *  Anything still active after the deadline stays in Redis as a stalled job /
+ *  RUNNING run and is finalized by reconcile() at next boot. */
 export async function shutdownRunner(maxWaitMs = 30_000): Promise<void> {
-  queue.pause();
   if (reaperTimer) clearInterval(reaperTimer);
   if (retentionTimer) clearInterval(retentionTimer);
-  const deadline = Date.now() + maxWaitMs;
-  while (queue.pending > 0 && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 500));
+  const worker = runsWorker;
+  runsWorker = null;
+  if (worker) {
+    await Promise.race([
+      worker.close(), // graceful: waits for active jobs
+      new Promise((resolve) => setTimeout(resolve, maxWaitMs)),
+    ]);
+    await worker.close(true).catch(() => undefined);
   }
+  await runsQueue?.close().catch(() => undefined);
+  runsQueue = null;
   await shutdownEvents();
+  await closeRedis();
 }

@@ -1,13 +1,13 @@
 import { AgentType, RunEventType, RunKind, RunStatus } from "@prisma/client";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
-import { config } from "../config";
 import { logger } from "../logger";
 import { HttpError } from "../middleware/error";
 import { assertRunAllowed } from "../billing/metering";
 import { emit } from "../events/event.service";
 import { ensureAgentForType } from "../workflows/workflow.service";
 import { RunTokenContext } from "../llm/tokens";
+import { runtimeLimitsFor } from "./limits";
 import { executeRunNow, remainingBudgetMs } from "./runner";
 
 export interface DelegationResult {
@@ -35,19 +35,21 @@ export async function executeDelegation(
   }
 
   // Guardrails — enforced server-side, never trusted from the runtime.
-  if (parent.depth >= config.MAX_DELEGATION_DEPTH) {
+  // Plan-based (B4) when quota enforcement is on; platform defaults otherwise.
+  const limits = await runtimeLimitsFor(ctx.tenantId);
+  if (parent.depth >= limits.maxDelegationDepth) {
     throw new HttpError(
       422,
       "DELEGATION_LIMIT",
-      `Maximum delegation depth (${config.MAX_DELEGATION_DEPTH}) reached.`
+      `Maximum delegation depth (${limits.maxDelegationDepth}) reached.`
     );
   }
   const childCount = await prisma.run.count({ where: { parentRunId: parent.id } });
-  if (childCount >= config.MAX_CHILD_RUNS_PER_RUN) {
+  if (childCount >= limits.maxChildRuns) {
     throw new HttpError(
       422,
       "DELEGATION_LIMIT",
-      `Maximum child runs per run (${config.MAX_CHILD_RUNS_PER_RUN}) reached.`
+      `Maximum child runs per run (${limits.maxChildRuns}) reached.`
     );
   }
 

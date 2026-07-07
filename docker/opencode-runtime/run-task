@@ -5,6 +5,7 @@
  * Contract:
  *  - Reads ONE JSON line from stdin:
  *      { runId, agent: { type, systemPrompt, model }, task, timeoutMs,
+ *        limits?: { maxRounds, commandTimeoutMs },   // plan-based (B4)
  *        llm: { baseUrl, token } }
  *  - Plain progress lines go to stderr; structured events go to stderr as
  *    `@@EVENT@@{json}` lines (RUN_PROGRESS, FILE_WRITE, local TOOL_CALL only —
@@ -25,8 +26,22 @@ const fs = require("fs");
 const path = require("path");
 
 const WORKSPACE = "/workspace";
-const MAX_ROUNDS = 8;
-const COMMAND_TIMEOUT_MS = 120_000;
+// Fallbacks when the host does not send plan-based limits (B4) in the task.
+const DEFAULT_MAX_ROUNDS = 8;
+const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+
+/** Plan-based runtime limits from the task payload, sanitized with defaults. */
+function limitsFor(task) {
+  const raw = (task && task.limits) || {};
+  const positiveInt = (value, fallback) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+  };
+  return {
+    maxRounds: positiveInt(raw.maxRounds, DEFAULT_MAX_ROUNDS),
+    commandTimeoutMs: positiveInt(raw.commandTimeoutMs, DEFAULT_COMMAND_TIMEOUT_MS),
+  };
+}
 
 function log(line) {
   process.stderr.write(`${line}\n`);
@@ -186,13 +201,13 @@ function toolListDir(action) {
     : { type: "list_dir", path: rel, ok: false, error: "not a directory" };
 }
 
-function toolRunCommand(action) {
+function toolRunCommand(action, commandTimeoutMs) {
   return new Promise((resolve) => {
     log(`[tool] run_command ${action.command}`);
     execFile(
       "/bin/sh",
       ["-c", action.command],
-      { cwd: WORKSPACE, timeout: COMMAND_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+      { cwd: WORKSPACE, timeout: commandTimeoutMs, maxBuffer: 1024 * 1024 },
       (err, stdout, stderr) => {
         const exitCode = err && typeof err.code === "number" ? err.code : err ? 1 : 0;
         resolve({
@@ -272,7 +287,9 @@ function invokeOpenCode(task) {
 
 /* ---------- Executor 2: built-in agent loop (fallback) ---------- */
 
-const TOOL_PROTOCOL = [
+function toolProtocol(commandTimeoutMs) {
+  const commandTimeoutS = Math.round(commandTimeoutMs / 1000);
+  return [
   "",
   "## Tool protocol",
   "You are operating autonomously with tool access. Respond ONLY with a single JSON object,",
@@ -285,7 +302,7 @@ const TOOL_PROTOCOL = [
   '       | {"type": "tool_call", "server": string, "tool": string, "args": object}',
   "Rules:",
   "- File paths are relative to /workspace; you cannot touch anything outside /workspace.",
-  "- Commands run with sh -c inside /workspace (120 s limit). No network access is guaranteed.",
+  `- Commands run with sh -c inside /workspace (${commandTimeoutS} s limit). No network access is guaranteed.`,
   '- "tool_call" invokes one of the remote MCP tools listed under "Your capabilities" above.',
   '  Pass `server` EXACTLY as the name shown there (it may be an arbitrary label, not the',
   '  provider brand) and `tool` as one of that server\'s tools. Do not invent a server name.',
@@ -295,7 +312,8 @@ const TOOL_PROTOCOL = [
   '- When the task is complete, reply with done=true, an empty actions array, and a "summary"',
   "  string that is your final answer following your output contract.",
   "- Keep each round small: at most 5 actions.",
-].join("\n");
+  ].join("\n");
+}
 
 function parsePlan(text) {
   let candidate = text.trim();
@@ -332,14 +350,15 @@ function synthesizeOutput(written, lastThought) {
 }
 
 async function runFallbackLoop(task) {
-  const system = `${task.agent.systemPrompt}\n${TOOL_PROTOCOL}`;
+  const limits = limitsFor(task);
+  const system = `${task.agent.systemPrompt}\n${toolProtocol(limits.commandTimeoutMs)}`;
   const messages = [{ role: "user", content: task.task }];
   const usage = { model: task.agent.model, inputTokens: 0, outputTokens: 0 };
   const toolCalls = [];
   const written = [];         // { path, content } — what the agent actually produced
   let lastThought = "";
 
-  for (let round = 1; round <= MAX_ROUNDS; round++) {
+  for (let round = 1; round <= limits.maxRounds; round++) {
     log(`[agent] round ${round}: calling ${task.agent.model}`);
     emitEvent("RUN_PROGRESS", { message: `round ${round}: calling ${task.agent.model}` });
     const resp = await llmComplete(task.llm, task.agent.model, system, messages);
@@ -374,7 +393,7 @@ async function runFallbackLoop(task) {
         } else if (action.type === "list_dir") {
           results.push(toolListDir(action));
         } else if (action.type === "run_command") {
-          results.push(await toolRunCommand(action));
+          results.push(await toolRunCommand(action, limits.commandTimeoutMs));
         } else if (action.type === "tool_call") {
           results.push(await toolRemoteCall(task.llm, action));
         } else {
@@ -415,7 +434,7 @@ async function runFallbackLoop(task) {
   return {
     status: "failed",
     output: null,
-    error: `Agent did not finish within ${MAX_ROUNDS} rounds.`,
+    error: `Agent did not finish within ${limits.maxRounds} rounds.`,
     usage,
     toolCalls,
   };

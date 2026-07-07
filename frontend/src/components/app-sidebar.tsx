@@ -15,6 +15,7 @@ import {
   PlugsConnectedIcon,
   HouseIcon,
   LightningIcon,
+  CpuIcon,
   QuestionIcon,
   RobotIcon,
   SignOutIcon,
@@ -141,6 +142,18 @@ export function AppSidebar() {
                     <Link href="/dashboard/admin/triggers">
                       <LightningIcon />
                       <span>Trigger runs</span>
+                    </Link>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+                <SidebarMenuItem>
+                  <SidebarMenuButton
+                    asChild
+                    isActive={pathname.startsWith('/dashboard/admin/models')}
+                    tooltip="Models"
+                  >
+                    <Link href="/dashboard/admin/models">
+                      <CpuIcon />
+                      <span>Models</span>
                     </Link>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
