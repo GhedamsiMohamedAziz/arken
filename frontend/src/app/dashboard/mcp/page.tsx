@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import { useSearchParams } from 'next/navigation'
 import {
   ArrowRightIcon,
+  ArrowSquareOutIcon,
   ArrowsClockwiseIcon,
   CheckCircleIcon,
   CircleNotchIcon,
@@ -85,6 +86,7 @@ import {
   type ApProvisionState,
   type Connector,
   type ConnectorAuthType,
+  type ConnectorsStatus,
   type MCPServer,
   type MCPServerType,
   type Workspace,
@@ -703,7 +705,7 @@ export default function McpPage() {
         </TabsContent>
 
         <TabsContent value="connectors">
-          <AppConnectorsSection />
+          <AppConnectorsSection workspaceId={workspaceId} />
         </TabsContent>
       </Tabs>
 
@@ -1180,8 +1182,8 @@ function ActivepiecesEngineCard({
               )}
             </div>
             <p className="text-muted-foreground mt-1 max-w-xl text-sm">
-              Runs a dedicated, self-hosted Activepieces instance for this workspace so
-              agents can execute 700+ app actions.
+              Runs automatically — a dedicated, self-hosted engine is provisioned for
+              your workspace so agents can execute 700+ app actions. No setup required.
             </p>
 
             {/* Booting spinner line */}
@@ -1242,10 +1244,22 @@ function ActivepiecesEngineCard({
               Retry
             </Button>
           ) : (
-            <Button onClick={trigger} disabled={busy || !workspaceId}>
-              {busy ? <CircleNotchIcon className="animate-spin" /> : <LightningIcon weight="fill" />}
-              Enable Activepieces
-            </Button>
+            /* NONE / STOPPED — auto-provision is the norm; keep only a discreet
+               manual trigger for pre-existing workspaces, never a primary CTA. */
+            <div className="flex flex-col items-end gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={trigger}
+                disabled={busy || !workspaceId}
+              >
+                {busy ? <CircleNotchIcon className="animate-spin" /> : <LightningIcon weight="fill" />}
+                Provision now
+              </Button>
+              <span className="text-muted-foreground text-[11px]">
+                Provisions automatically
+              </span>
+            </div>
           )}
         </div>
       </div>
@@ -1355,26 +1369,81 @@ function ConnectorLogo({
   )
 }
 
+function EngineStatusPill({ engine }: { engine: ConnectorsStatus['engine'] }) {
+  if (engine === 'RUNNING') {
+    return (
+      <span className="text-muted-foreground flex items-center gap-1.5 text-xs">
+        <span className="size-1.5 rounded-full bg-emerald-500" />
+        Engine running
+      </span>
+    )
+  }
+  if (engine === 'PENDING') {
+    return (
+      <span className="text-muted-foreground flex items-center gap-1.5 text-xs">
+        <CircleNotchIcon className="size-3 animate-spin" />
+        Engine starting…
+      </span>
+    )
+  }
+  if (engine === 'ERROR') {
+    return (
+      <span className="flex items-center gap-1.5 text-xs text-red-600 dark:text-red-400">
+        <WarningCircleIcon className="size-3.5" />
+        Engine error
+      </span>
+    )
+  }
+  return (
+    <span className="text-muted-foreground flex items-center gap-1.5 text-xs">
+      <span className="size-1.5 rounded-full bg-zinc-400" />
+      Engine provisioning…
+    </span>
+  )
+}
+
+function ConnectionBadge({ connected }: { connected: boolean }) {
+  return connected ? (
+    <Badge className="border-0 bg-emerald-500/10 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+      <CheckCircleIcon weight="fill" className="size-3" />
+      Connected
+    </Badge>
+  ) : (
+    <Badge className="border-0 bg-amber-500/10 text-[10px] font-medium text-amber-700 dark:text-amber-500">
+      <span className="size-1.5 rounded-full bg-current" />
+      Waiting connection
+    </Badge>
+  )
+}
+
 function ConnectorCard({
   connector,
+  connected,
   onSelect,
 }: {
   connector: Connector
+  connected: boolean
   onSelect: () => void
 }) {
   return (
     <button
       type="button"
       onClick={onSelect}
-      className="bg-card ring-foreground/10 flex flex-col rounded-2xl p-4 text-left ring-1 transition-shadow hover:shadow-md focus-visible:ring-2 focus-visible:ring-primary/50"
+      className={cn(
+        'bg-card flex flex-col rounded-2xl p-4 text-left ring-1 transition-shadow hover:shadow-md focus-visible:ring-2 focus-visible:ring-primary/50',
+        connected ? 'ring-emerald-500/30' : 'ring-foreground/10',
+      )}
     >
       <div className="flex items-start gap-3">
         <ConnectorLogo connector={connector} size={40} />
         <div className="min-w-0 flex-1">
           <div className="truncate text-sm font-semibold">{connector.displayName}</div>
-          <Badge className={cn('mt-1 border-0 text-[10px] font-medium', AUTH_BADGE[connector.authType])}>
-            {AUTH_LABEL[connector.authType]}
-          </Badge>
+          <div className="mt-1 flex flex-wrap items-center gap-1">
+            <Badge className={cn('border-0 text-[10px] font-medium', AUTH_BADGE[connector.authType])}>
+              {AUTH_LABEL[connector.authType]}
+            </Badge>
+            <ConnectionBadge connected={connected} />
+          </div>
         </div>
       </div>
       <p className="text-muted-foreground mt-3 line-clamp-2 min-h-[2rem] text-xs">
@@ -1400,7 +1469,18 @@ function ConnectorCard({
   )
 }
 
-function ConnectorDetail({ connector }: { connector: Connector }) {
+function ConnectorDetail({
+  connector,
+  connected,
+  engine,
+  baseUrl,
+}: {
+  connector: Connector
+  connected: boolean
+  engine: ConnectorsStatus['engine']
+  baseUrl?: string
+}) {
+  const engineReady = engine === 'RUNNING' && !!baseUrl
   return (
     <div className="space-y-6 px-4 pb-8">
       <p className="text-muted-foreground text-sm">
@@ -1488,27 +1568,48 @@ function ConnectorDetail({ connector }: { connector: Connector }) {
         </div>
       </div>
 
-      {/* Connect — honest "coming soon" (execution is out of scope in v1) */}
+      {/* Connect / Manage — deep-links into this workspace's dedicated engine */}
       <div>
-        <Button className="w-full" disabled>
-          <PlugsConnectedIcon />
-          Connect — coming soon
-        </Button>
-        <p className="text-muted-foreground mt-2 text-center text-xs">
-          Browsing only for now. Actually connecting {connector.displayName} to run its{' '}
-          {connector.actionCount} action{connector.actionCount === 1 ? '' : 's'} is on the
-          roadmap.
-        </p>
+        {engineReady ? (
+          <>
+            <Button
+              className="w-full"
+              variant={connected ? 'outline' : 'default'}
+              onClick={() => window.open(baseUrl, '_blank', 'noopener,noreferrer')}
+            >
+              {connected ? <CheckCircleIcon weight="fill" /> : <PlugsConnectedIcon />}
+              {connected ? 'Manage connection' : 'Connect'}
+              <ArrowSquareOutIcon />
+            </Button>
+            <p className="text-muted-foreground mt-2 text-center text-xs">
+              Opens your workspace&apos;s automation engine in a new tab to{' '}
+              {connected ? 'manage' : 'authorize'} {connector.displayName}.
+            </p>
+          </>
+        ) : (
+          <>
+            <Button className="w-full" disabled>
+              <CircleNotchIcon className={cn(engine === 'PENDING' && 'animate-spin')} />
+              Engine starting…
+            </Button>
+            <p className="text-muted-foreground mt-2 text-center text-xs">
+              {engine === 'ERROR'
+                ? 'The automation engine hit an error — retry it from the MCP Servers tab.'
+                : 'The automation engine is still starting. Connecting will be available once it is running.'}
+            </p>
+          </>
+        )}
       </div>
     </div>
   )
 }
 
-function AppConnectorsSection() {
+function AppConnectorsSection({ workspaceId }: { workspaceId: string }) {
   const [query, setQuery] = useState('')
   const [debounced, setDebounced] = useState('')
   const [category, setCategory] = useState('all')
   const [authType, setAuthType] = useState('all')
+  const [connectedOnly, setConnectedOnly] = useState(false)
 
   const [items, setItems] = useState<Connector[] | null>(null)
   const [total, setTotal] = useState(0)
@@ -1516,6 +1617,52 @@ function AppConnectorsSection() {
   const [error, setError] = useState<string | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
   const [selected, setSelected] = useState<Connector | null>(null)
+
+  // Per-tenant connection state (which apps are connected + engine lifecycle).
+  const [status, setStatus] = useState<ConnectorsStatus | null>(null)
+
+  // Load connection status for the selected workspace. Only ever sets state
+  // after an await, so the effect that calls it never cascades synchronously.
+  const refreshStatus = useCallback(async (): Promise<ConnectorsStatus | null> => {
+    if (!workspaceId) return null
+    try {
+      const s = await connectorsApi.status(workspaceId)
+      setStatus(s)
+      return s
+    } catch {
+      // Best-effort: keep the catalog usable even if status is unavailable.
+      setStatus(null)
+      return null
+    }
+  }, [workspaceId])
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void refreshStatus()
+  }, [refreshStatus])
+
+  // While the engine is booting, poll so cards flip to "Connected" and buttons
+  // enable without a manual refresh. Capped so a stuck boot doesn't poll forever.
+  const engineStatus = status?.engine
+  useEffect(() => {
+    if (engineStatus !== 'PENDING') return
+    let attempts = 0
+    const MAX = 45
+    const timer = setInterval(async () => {
+      attempts += 1
+      const s = await refreshStatus()
+      if (!s || s.engine !== 'PENDING' || attempts >= MAX) clearInterval(timer)
+    }, 3_000)
+    return () => clearInterval(timer)
+  }, [engineStatus, refreshStatus])
+
+  const connectedSet = useMemo(
+    () => new Set(status?.connectedApps ?? []),
+    [status],
+  )
+  const engine: ConnectorsStatus['engine'] = status?.engine ?? 'NONE'
+  const baseUrl = status?.baseUrl
+  const connectedCount = status?.connectedCount ?? 0
 
   // Debounce the search input (300ms) before hitting the server.
   useEffect(() => {
@@ -1579,6 +1726,15 @@ function AppConnectorsSection() {
 
   const hasMore = items !== null && items.length < total
 
+  // "Connected only" is a client-side filter over the already-loaded page — the
+  // set of connected apps is small, so this needs no extra server round-trip.
+  const display =
+    items === null
+      ? null
+      : connectedOnly
+        ? items.filter((c) => connectedSet.has(c.name))
+        : items
+
   return (
     <div className="space-y-6">
       {/* Toolbar */}
@@ -1619,15 +1775,44 @@ function AppConnectorsSection() {
             ))}
           </SelectContent>
         </Select>
+        <Button
+          variant={connectedOnly ? 'default' : 'outline'}
+          onClick={() => setConnectedOnly((v) => !v)}
+          disabled={connectedCount === 0}
+          title={
+            connectedCount === 0
+              ? 'No apps connected yet'
+              : 'Show only connected apps'
+          }
+        >
+          <CheckCircleIcon weight={connectedOnly ? 'fill' : 'regular'} />
+          Connected only
+        </Button>
       </div>
 
-      {items !== null && (
-        <div className="text-muted-foreground text-sm">
-          <span className="text-foreground font-semibold">{total}</span>{' '}
-          {total === 1 ? 'app' : 'apps'}
-          {(params.q || params.category || params.authType) && ' match your filters'}
-        </div>
-      )}
+      {/* Summary: connected count + engine lifecycle */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
+        <span className="text-muted-foreground">
+          <span className="text-foreground font-semibold">{connectedCount}</span>{' '}
+          connected
+          {status !== null && (
+            <>
+              {' '}
+              /{' '}
+              <span className="text-foreground font-semibold">
+                {Math.max(total, connectedCount)}
+              </span>{' '}
+              apps
+            </>
+          )}
+        </span>
+        <EngineStatusPill engine={engine} />
+        {items !== null && (params.q || params.category || params.authType) && (
+          <span className="text-muted-foreground text-xs">
+            {total} match your filters
+          </span>
+        )}
+      </div>
 
       {error && (
         <Alert variant="destructive">
@@ -1637,36 +1822,41 @@ function AppConnectorsSection() {
       )}
 
       {/* Grid / states */}
-      {items === null ? (
+      {display === null ? (
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {Array.from({ length: 8 }).map((_, i) => (
             <Skeleton key={i} className="h-44 w-full rounded-2xl" />
           ))}
         </div>
-      ) : items.length === 0 ? (
+      ) : display.length === 0 ? (
         <Card>
           <CardContent className="flex min-h-56 flex-col items-center justify-center gap-1 text-center">
             <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-2xl">
               <MagnifyingGlassIcon className="size-6" />
             </div>
-            <h3 className="mt-4 text-lg font-semibold">No apps match</h3>
+            <h3 className="mt-4 text-lg font-semibold">
+              {connectedOnly ? 'No connected apps' : 'No apps match'}
+            </h3>
             <p className="text-muted-foreground max-w-sm text-sm">
-              Try a different search term, category or auth type.
+              {connectedOnly
+                ? 'None of the loaded apps are connected yet. Connect one from its detail panel, or turn off “Connected only”.'
+                : 'Try a different search term, category or auth type.'}
             </p>
           </CardContent>
         </Card>
       ) : (
         <>
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {items.map((connector) => (
+            {display.map((connector) => (
               <ConnectorCard
                 key={connector.name}
                 connector={connector}
+                connected={connectedSet.has(connector.name)}
                 onSelect={() => setSelected(connector)}
               />
             ))}
           </div>
-          {hasMore && (
+          {hasMore && !connectedOnly && (
             <div className="flex justify-center">
               <Button variant="outline" onClick={loadMore} disabled={loadingMore}>
                 {loadingMore ? (
@@ -1699,7 +1889,12 @@ function AppConnectorsSection() {
                   </div>
                 </div>
               </SheetHeader>
-              <ConnectorDetail connector={selected} />
+              <ConnectorDetail
+                connector={selected}
+                connected={connectedSet.has(selected.name)}
+                engine={engine}
+                baseUrl={baseUrl}
+              />
             </>
           )}
         </SheetContent>

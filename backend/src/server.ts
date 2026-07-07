@@ -1,7 +1,9 @@
 import { Server } from "http";
+import { ApInstanceStatus } from "@prisma/client";
 import { config } from "./config";
 import { logger } from "./logger";
 import { prisma } from "./prisma";
+import { getContainerState, startContainer } from "./lib/docker";
 import { createApp } from "./app";
 import { createGatewayApp } from "./llm/gateway";
 import { seedModelPricing } from "./llm/pricing";
@@ -11,6 +13,51 @@ import {
   startApprovalExpiryTicker,
   stopApprovalExpiryTicker,
 } from "./services/approval.service";
+
+/**
+ * Boot-time reconciliation for per-tenant Activepieces engines: a Docker daemon
+ * restart leaves their containers stopped. For every provisioned instance we
+ * best-effort (re)start its container so the engine is up without any manual
+ * action. Never blocks or fails boot — Docker/AP being unavailable is tolerated.
+ */
+async function reconcileActivepiecesInstances(): Promise<void> {
+  let rows;
+  try {
+    rows = await prisma.tenantActivepieces.findMany({
+      where: { containerId: { not: null } },
+      select: { tenantId: true, containerId: true, status: true },
+    });
+  } catch (err) {
+    logger.warn({ err }, "activepieces reconciliation: could not list instances");
+    return;
+  }
+
+  let started = 0;
+  for (const row of rows) {
+    const containerId = row.containerId;
+    if (!containerId) continue;
+    try {
+      const state = await getContainerState(containerId);
+      if (!state.exists) {
+        // Container is gone — flip a RUNNING row to STOPPED so status is honest.
+        // Re-creation happens lazily on the next provision/ensure call.
+        if (row.status === ApInstanceStatus.RUNNING) {
+          await prisma.tenantActivepieces
+            .update({ where: { tenantId: row.tenantId }, data: { status: ApInstanceStatus.STOPPED } })
+            .catch(() => undefined);
+        }
+        continue;
+      }
+      if (!state.running) {
+        await startContainer(containerId);
+        started++;
+      }
+    } catch (err) {
+      logger.warn({ err, tenantId: row.tenantId }, "activepieces reconciliation: start failed");
+    }
+  }
+  logger.info({ instances: rows.length, started }, "activepieces instances reconciled");
+}
 
 async function main(): Promise<void> {
   // Model catalog defaults (create-only — admin edits are never overwritten).
@@ -33,6 +80,12 @@ async function main(): Promise<void> {
   startLocalScheduler();
   startApprovalExpiryTicker(); // B6: expires PENDING approvals past their 24h deadline
   logger.info("run queue initialized (reconciliation done, reaper armed)");
+
+  // Best-effort: (re)start per-tenant Activepieces engines after a Docker/host
+  // restart. Never blocks boot — failures are logged and swallowed.
+  await reconcileActivepiecesInstances().catch((err) =>
+    logger.warn({ err }, "activepieces reconciliation crashed")
+  );
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {

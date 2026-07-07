@@ -11,6 +11,7 @@ import { discoveredToolsOf } from "../../mcp/mcp.service";
 import { ensureActivepiecesServer, ACTIVEPIECES_SERVER_NAME } from "./service";
 import { provisionTenantActivepieces } from "./bootstrap";
 import { apBaseUrl } from "./instance";
+import { listTenantConnections } from "./connections";
 
 /**
  * Workspace-scoped Activepieces integration endpoint. Mounted alongside the
@@ -115,6 +116,33 @@ workspaceIntegrationsRouter.get(
       toolsCount: await toolsCountFor(tenantId, workspaceId),
       baseUrl: apBaseUrl(row.hostPort),
       lastError: row.lastError ?? undefined,
+    });
+  }
+);
+
+/**
+ * GET /api/workspaces/:id/connectors/status  (any authenticated member)
+ *
+ * Connection state for the 753-app catalog for this tenant's dedicated engine:
+ *   → { engine, connectedApps: string[] (short names), connectedCount, baseUrl? }
+ *
+ * `baseUrl` is the tenant's AP instance URL (for building a connect deep-link);
+ * NO secret (token) is ever returned. Best-effort: an unreachable engine simply
+ * yields an empty connectedApps list with the current engine status.
+ */
+workspaceIntegrationsRouter.get(
+  "/:id/connectors/status",
+  async (req: AuthedRequest, res: Response) => {
+    const tenantId = req.auth!.tenantId;
+    const workspaceId = String(req.params.id);
+    await getWorkspace(tenantId, workspaceId);
+
+    const { engine, connectedApps, baseUrl } = await listTenantConnections(tenantId, workspaceId);
+    res.json({
+      engine,
+      connectedApps,
+      connectedCount: connectedApps.length,
+      ...(baseUrl ? { baseUrl } : {}),
     });
   }
 );

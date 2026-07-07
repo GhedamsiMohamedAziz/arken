@@ -2,6 +2,8 @@ import { randomUUID } from "crypto";
 import { Prisma, RunStatus, Workspace, WorkspaceStatus, WorkflowExecutionStatus } from "@prisma/client";
 import { prisma } from "../prisma";
 import { logger } from "../logger";
+import { config } from "../config";
+import { provisionTenantActivepieces } from "../integrations/activepieces/bootstrap";
 import { HttpError, notFound } from "../middleware/error";
 import { assertWorkspaceCreationAllowed } from "../billing/metering";
 import { AGENT_TEMPLATES } from "../agents/templates";
@@ -136,6 +138,18 @@ export async function createWorkspace(
       },
     });
     logger.info({ tenantId, workspaceId: id, containerId: ref.containerId }, "workspace provisioned");
+
+    // Fire-and-forget: bring up the tenant's dedicated Activepieces automation
+    // engine in the background so the whole flow is 100% automatic (no manual
+    // "Enable"). Never awaited and never allowed to fail workspace creation —
+    // the pipeline is idempotent (one instance per tenant) and self-reporting.
+    if (config.activepiecesProvisionEnabled) {
+      logger.info({ tenantId, workspaceId: id }, "auto-provisioning activepieces engine for tenant");
+      void provisionTenantActivepieces(tenantId, id).catch((err) =>
+        logger.warn({ err, tenantId, workspaceId: id }, "activepieces auto-provision failed")
+      );
+    }
+
     return toPublicWorkspace(ws, true);
   } catch (err) {
     const reason = err instanceof Error ? err.message.slice(0, 500) : "provisioning failed";

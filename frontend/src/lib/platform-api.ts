@@ -435,6 +435,19 @@ export interface ConnectorList {
   categories: string[]
 }
 
+/** Per-tenant connection state for the app catalog, backed by the dedicated engine. */
+export type ConnectorsEngineStatus = 'NONE' | 'PENDING' | 'RUNNING' | 'ERROR'
+
+export interface ConnectorsStatus {
+  /** Lifecycle of this workspace's dedicated Activepieces engine. */
+  engine: ConnectorsEngineStatus
+  /** Short connector names (e.g. `slack`, `gmail`) currently connected. */
+  connectedApps: string[]
+  connectedCount: number
+  /** Base URL of the tenant's engine — present once provisioned; deep-link root. */
+  baseUrl?: string
+}
+
 export const connectorsApi = {
   list(
     params: {
@@ -456,6 +469,10 @@ export const connectorsApi = {
   },
   get(name: string): Promise<{ connector: Connector }> {
     return request(`/api/connectors/${encodeURIComponent(name)}`)
+  },
+  /** Connection state (per connector) for a workspace's dedicated engine. */
+  status(workspaceId: string): Promise<ConnectorsStatus> {
+    return request(`/api/workspaces/${workspaceId}/connectors/status`)
   },
 }
 
