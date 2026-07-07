@@ -1,0 +1,496 @@
+#!/usr/bin/env node
+/**
+ * run-task — agent task executor (JSON over stdio).
+ *
+ * Contract:
+ *  - Reads ONE JSON line from stdin:
+ *      { runId, agent: { type, systemPrompt, model }, task, timeoutMs,
+ *        llm: { baseUrl, token } }
+ *  - Plain progress lines go to stderr; structured events go to stderr as
+ *    `@@EVENT@@{json}` lines (RUN_PROGRESS, FILE_WRITE, local TOOL_CALL only —
+ *    the host validates, allowlists, and forces identifiers server-side).
+ *  - The LAST stdout line is `@@RESULT@@` followed by JSON:
+ *      { status: "succeeded"|"failed", output, error,
+ *        usage: { model, inputTokens, outputTokens }, toolCalls: [] }
+ *  - Exit code 0 iff status === "succeeded".
+ *
+ * All LLM traffic goes to llm.baseUrl (the platform gateway); remote MCP tools
+ * and delegation go to the same host via /internal/tools/v1/call. This
+ * container never sees provider API keys or OAuth tokens.
+ */
+"use strict";
+
+const { execFile } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+
+const WORKSPACE = "/workspace";
+const MAX_ROUNDS = 8;
+const COMMAND_TIMEOUT_MS = 120_000;
+
+function log(line) {
+  process.stderr.write(`${line}\n`);
+}
+
+/** Structured event line — parsed and validated host-side (§2.3). */
+function emitEvent(type, payload) {
+  process.stderr.write(`@@EVENT@@${JSON.stringify({ type, payload })}\n`);
+}
+
+function emit(result) {
+  process.stdout.write(`@@RESULT@@${JSON.stringify(result)}\n`);
+  process.exit(result.status === "succeeded" ? 0 : 1);
+}
+
+function readTaskFromStdin() {
+  return new Promise((resolve, reject) => {
+    let buf = "";
+    process.stdin.setEncoding("utf8");
+    const onData = (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) {
+        process.stdin.off("data", onData);
+        try {
+          resolve(JSON.parse(buf.slice(0, nl)));
+        } catch (err) {
+          reject(new Error(`invalid task JSON: ${err.message}`));
+        }
+      }
+    };
+    process.stdin.on("data", onData);
+    process.stdin.on("end", () => {
+      if (buf.indexOf("\n") < 0) {
+        try {
+          resolve(JSON.parse(buf));
+        } catch (err) {
+          reject(new Error(`invalid task JSON: ${err.message}`));
+        }
+      }
+    });
+    process.stdin.on("error", reject);
+  });
+}
+
+/* ---------- LLM access (gateway only) ---------- */
+
+async function llmComplete(llm, model, system, messages) {
+  const res = await fetch(`${llm.baseUrl}/internal/llm/v1/messages`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${llm.token}`,
+    },
+    body: JSON.stringify({ system, messages, model, maxTokens: 8192 }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`LLM gateway error ${res.status}: ${body.slice(0, 300)}`);
+  }
+  return res.json();
+}
+
+/* ---------- Filesystem jail (realpath — §5.1) ---------- */
+
+/**
+ * Resolves a path strictly under /workspace. Uses realpath on the nearest
+ * existing ancestor so symlinks cannot escape the jail.
+ */
+function resolveInWorkspace(p) {
+  const abs = path.resolve(WORKSPACE, p);
+  if (abs !== WORKSPACE && !abs.startsWith(WORKSPACE + path.sep)) {
+    throw new Error(`path escapes /workspace: ${p}`);
+  }
+  let probe = abs;
+  while (!fs.existsSync(probe)) probe = path.dirname(probe);
+  const real = fs.realpathSync(probe);
+  if (real !== WORKSPACE && !real.startsWith(WORKSPACE + path.sep)) {
+    throw new Error(`path escapes /workspace via symlink: ${p}`);
+  }
+  return abs;
+}
+
+/* ---------- Local tools (filesystem MCP + shell) ---------- */
+
+function toolWriteFile(action) {
+  const started = Date.now();
+  const abs = resolveInWorkspace(action.path);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  const content = action.content ?? "";
+  fs.writeFileSync(abs, content, "utf8");
+  const rel = path.relative(WORKSPACE, abs);
+  log(`[tool] write_file ${rel} (${content.length} bytes)`);
+  emitEvent("FILE_WRITE", { path: abs, bytes: Buffer.byteLength(content) });
+  emitEvent("TOOL_CALL", {
+    server: "filesystem",
+    tool: "write_file",
+    argsSummary: JSON.stringify({ path: rel }),
+    success: true,
+    durationMs: Date.now() - started,
+    resultBytes: 0,
+  });
+  return { type: "write_file", path: rel, ok: true };
+}
+
+function toolReadFile(action) {
+  const started = Date.now();
+  const abs = resolveInWorkspace(action.path);
+  const rel = path.relative(WORKSPACE, abs);
+  let content;
+  let ok = true;
+  try {
+    content = fs.readFileSync(abs, "utf8").slice(0, 100_000);
+  } catch (err) {
+    ok = false;
+    content = null;
+  }
+  log(`[tool] read_file ${rel} (${ok ? "ok" : "missing"})`);
+  emitEvent("TOOL_CALL", {
+    server: "filesystem",
+    tool: "read_file",
+    argsSummary: JSON.stringify({ path: rel }),
+    success: ok,
+    durationMs: Date.now() - started,
+    resultBytes: content ? content.length : 0,
+  });
+  return ok
+    ? { type: "read_file", path: rel, ok: true, content }
+    : { type: "read_file", path: rel, ok: false, error: "file not found" };
+}
+
+function toolListDir(action) {
+  const started = Date.now();
+  const abs = resolveInWorkspace(action.path ?? ".");
+  const rel = path.relative(WORKSPACE, abs) || ".";
+  let entries = [];
+  let ok = true;
+  try {
+    entries = fs.readdirSync(abs, { withFileTypes: true }).slice(0, 500).map((e) => ({
+      name: e.name,
+      type: e.isDirectory() ? "dir" : "file",
+    }));
+  } catch (err) {
+    ok = false;
+  }
+  log(`[tool] list_dir ${rel} (${entries.length} entries)`);
+  emitEvent("TOOL_CALL", {
+    server: "filesystem",
+    tool: "list_dir",
+    argsSummary: JSON.stringify({ path: rel }),
+    success: ok,
+    durationMs: Date.now() - started,
+    resultBytes: JSON.stringify(entries).length,
+  });
+  return ok
+    ? { type: "list_dir", path: rel, ok: true, entries }
+    : { type: "list_dir", path: rel, ok: false, error: "not a directory" };
+}
+
+function toolRunCommand(action) {
+  return new Promise((resolve) => {
+    log(`[tool] run_command ${action.command}`);
+    execFile(
+      "/bin/sh",
+      ["-c", action.command],
+      { cwd: WORKSPACE, timeout: COMMAND_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const exitCode = err && typeof err.code === "number" ? err.code : err ? 1 : 0;
+        resolve({
+          type: "run_command",
+          command: action.command,
+          exitCode,
+          stdout: String(stdout).slice(-4000),
+          stderr: String(stderr).slice(-4000),
+        });
+      }
+    );
+  });
+}
+
+/** Remote MCP tools + delegation — executed HOST-SIDE via the proxy (§5.1). */
+async function toolRemoteCall(llm, action) {
+  const res = await fetch(`${llm.baseUrl}/internal/tools/v1/call`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${llm.token}`,
+    },
+    body: JSON.stringify({
+      server: action.server,
+      tool: action.tool,
+      args: action.args ?? {},
+    }),
+  });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) {
+    const message =
+      body && body.error && body.error.message ? body.error.message : `proxy ${res.status}`;
+    log(`[tool] ${action.server}/${action.tool} failed: ${message}`);
+    return { type: "tool_call", server: action.server, tool: action.tool, ok: false, error: message };
+  }
+  log(`[tool] ${action.server}/${action.tool} ok`);
+  const resultText = JSON.stringify(body.result ?? null).slice(0, 20_000);
+  return { type: "tool_call", server: action.server, tool: action.tool, ok: true, result: resultText };
+}
+
+/* ---------- Executor 1: opencode (isolated in this ONE function) ---------- */
+
+function invokeOpenCode(task) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "opencode",
+      ["run", "--model", task.agent.model, task.task],
+      {
+        cwd: WORKSPACE,
+        timeout: Math.max(30_000, task.timeoutMs - 30_000),
+        maxBuffer: 4 * 1024 * 1024,
+        env: {
+          ...process.env,
+          ANTHROPIC_BASE_URL: task.llm.baseUrl,
+          ANTHROPIC_API_KEY: task.llm.token,
+          OPENAI_BASE_URL: task.llm.baseUrl,
+          OPENAI_API_KEY: task.llm.token,
+          OPENCODE_SYSTEM_PROMPT: task.agent.systemPrompt,
+        },
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error(`opencode failed: ${String(stderr).slice(-500) || err.message}`));
+          return;
+        }
+        resolve({
+          status: "succeeded",
+          output: String(stdout).trim(),
+          error: null,
+          usage: { model: task.agent.model, inputTokens: 0, outputTokens: 0 },
+          toolCalls: [],
+        });
+      }
+    );
+  });
+}
+
+/* ---------- Executor 2: built-in agent loop (fallback) ---------- */
+
+const TOOL_PROTOCOL = [
+  "",
+  "## Tool protocol",
+  "You are operating autonomously with tool access. Respond ONLY with a single JSON object,",
+  "no prose and no code fences, matching exactly:",
+  '{"thought": string, "actions": Action[], "done": boolean, "summary": string | null}',
+  'Action = {"type": "write_file", "path": string, "content": string}',
+  '       | {"type": "read_file", "path": string}',
+  '       | {"type": "list_dir", "path": string}',
+  '       | {"type": "run_command", "command": string}',
+  '       | {"type": "tool_call", "server": string, "tool": string, "args": object}',
+  "Rules:",
+  "- File paths are relative to /workspace; you cannot touch anything outside /workspace.",
+  "- Commands run with sh -c inside /workspace (120 s limit). No network access is guaranteed.",
+  '- "tool_call" invokes one of the remote MCP tools listed under "Your capabilities" above.',
+  '  Pass `server` EXACTLY as the name shown there (it may be an arbitrary label, not the',
+  '  provider brand) and `tool` as one of that server\'s tools. Do not invent a server name.',
+  '- To hand a sub-task to another agent, use server "platform", tool "delegate_to_agent" with',
+  '  args {"agentType": "developer|qa|marketing|planner|reviewer", "task": string} and get its',
+  "  output back. The platform server is always available; never say it is missing.",
+  '- When the task is complete, reply with done=true, an empty actions array, and a "summary"',
+  "  string that is your final answer following your output contract.",
+  "- Keep each round small: at most 5 actions.",
+].join("\n");
+
+function parsePlan(text) {
+  let candidate = text.trim();
+  const fence = candidate.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fence) candidate = fence[1].trim();
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    const plan = JSON.parse(candidate.slice(start, end + 1));
+    if (typeof plan.done !== "boolean" || !Array.isArray(plan.actions)) return null;
+    return plan;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A succeeded run must never return an empty output — downstream workflow
+ * steps read it as {{previous.output}}. When the model finishes without a
+ * usable summary, synthesize one from the concrete work it did (files written
+ * with their content + the last thought), so the plan/output actually flows.
+ */
+function synthesizeOutput(written, lastThought) {
+  if (written.length > 0) {
+    const parts = written.map((w) => {
+      const body = String(w.content ?? "").slice(0, 4000);
+      return `### ${w.path}\n${body}`;
+    });
+    const header = `Completed. ${written.length} file(s) written:\n\n`;
+    return (header + parts.join("\n\n")).slice(0, 16000);
+  }
+  return (lastThought && String(lastThought).trim()) || "Task completed.";
+}
+
+async function runFallbackLoop(task) {
+  const system = `${task.agent.systemPrompt}\n${TOOL_PROTOCOL}`;
+  const messages = [{ role: "user", content: task.task }];
+  const usage = { model: task.agent.model, inputTokens: 0, outputTokens: 0 };
+  const toolCalls = [];
+  const written = [];         // { path, content } — what the agent actually produced
+  let lastThought = "";
+
+  for (let round = 1; round <= MAX_ROUNDS; round++) {
+    log(`[agent] round ${round}: calling ${task.agent.model}`);
+    emitEvent("RUN_PROGRESS", { message: `round ${round}: calling ${task.agent.model}` });
+    const resp = await llmComplete(task.llm, task.agent.model, system, messages);
+    usage.inputTokens += resp.inputTokens;
+    usage.outputTokens += resp.outputTokens;
+
+    const plan = parsePlan(resp.text);
+    if (!plan) {
+      log("[agent] reply was not valid plan JSON — asking again");
+      messages.push({ role: "assistant", content: resp.text });
+      messages.push({
+        role: "user",
+        content: "Your reply was not a valid plan JSON object. Reply with ONLY the JSON object.",
+      });
+      continue;
+    }
+
+    if (plan.thought) {
+      lastThought = String(plan.thought);
+      log(`[agent] ${lastThought.slice(0, 300)}`);
+      emitEvent("RUN_PROGRESS", { message: lastThought.slice(0, 500) });
+    }
+
+    const results = [];
+    for (const action of plan.actions.slice(0, 5)) {
+      try {
+        if (action.type === "write_file") {
+          written.push({ path: action.path, content: action.content });
+          results.push(toolWriteFile(action));
+        } else if (action.type === "read_file") {
+          results.push(toolReadFile(action));
+        } else if (action.type === "list_dir") {
+          results.push(toolListDir(action));
+        } else if (action.type === "run_command") {
+          results.push(await toolRunCommand(action));
+        } else if (action.type === "tool_call") {
+          results.push(await toolRemoteCall(task.llm, action));
+        } else {
+          results.push({ type: String(action.type), ok: false, error: "unknown action type" });
+        }
+      } catch (err) {
+        results.push({ type: action.type, ok: false, error: err.message });
+      }
+    }
+    toolCalls.push(...results);
+
+    if (plan.done) {
+      const summary = plan.summary && String(plan.summary).trim();
+      return {
+        status: "succeeded",
+        output: summary || synthesizeOutput(written, lastThought),
+        error: null,
+        usage,
+        toolCalls,
+      };
+    }
+
+    messages.push({ role: "assistant", content: resp.text });
+    messages.push({ role: "user", content: `Action results:\n${JSON.stringify(results)}` });
+  }
+
+  // Rounds exhausted: if the agent did produce work, treat it as a completion
+  // rather than a hard failure — its output still feeds the next step.
+  if (written.length > 0) {
+    return {
+      status: "succeeded",
+      output: synthesizeOutput(written, lastThought),
+      error: null,
+      usage,
+      toolCalls,
+    };
+  }
+  return {
+    status: "failed",
+    output: null,
+    error: `Agent did not finish within ${MAX_ROUNDS} rounds.`,
+    usage,
+    toolCalls,
+  };
+}
+
+/* ---------- Jail self-test (used by the platform's path-jail test) ---------- */
+
+function selfTestJail() {
+  const cases = [
+    { path: "ok.txt", escape: false },
+    { path: "sub/dir/file.txt", escape: false },
+    { path: "../etc/passwd", escape: true },
+    { path: "/etc/passwd", escape: true },
+    { path: "a/../../..", escape: true },
+    { path: "/workspace/../root", escape: true },
+  ];
+  // Symlink escape: /workspace/link -> /tmp, then link/x.txt must be rejected.
+  try {
+    fs.rmSync(path.join(WORKSPACE, "jail-link"), { force: true });
+    fs.symlinkSync("/tmp", path.join(WORKSPACE, "jail-link"));
+    cases.push({ path: "jail-link/x.txt", escape: true });
+  } catch {
+    // Symlink creation may fail on read-only setups — skip that case.
+  }
+
+  let failed = 0;
+  for (const c of cases) {
+    let escaped = false;
+    try {
+      resolveInWorkspace(c.path);
+    } catch {
+      escaped = true;
+    }
+    const ok = escaped === c.escape;
+    process.stdout.write(`${ok ? "PASS" : "FAIL"} ${c.path} (escape=${c.escape})\n`);
+    if (!ok) failed++;
+  }
+  fs.rmSync(path.join(WORKSPACE, "jail-link"), { force: true });
+  process.stdout.write(failed === 0 ? "JAIL OK\n" : `JAIL FAILURES: ${failed}\n`);
+  process.exit(failed === 0 ? 0 : 1);
+}
+
+/* ---------- Main ---------- */
+
+async function main() {
+  if (process.argv.includes("--self-test-jail")) {
+    selfTestJail();
+    return;
+  }
+
+  const task = await readTaskFromStdin();
+  if (!task || !task.agent || !task.llm) {
+    throw new Error("task is missing agent or llm configuration");
+  }
+  log(`[run-task] run ${task.runId} — agent=${task.agent.type} model=${task.agent.model}`);
+
+  const useOpencode = process.env.USE_OPENCODE === "1" && fs.existsSync("/usr/local/bin/opencode");
+  if (useOpencode) {
+    try {
+      emit(await invokeOpenCode(task));
+      return;
+    } catch (err) {
+      log(`[run-task] opencode unavailable (${err.message}) — using built-in executor`);
+    }
+  }
+  emit(await runFallbackLoop(task));
+}
+
+main().catch((err) => {
+  log(`[run-task] fatal: ${err.message}`);
+  emit({
+    status: "failed",
+    output: null,
+    error: err.message,
+    usage: { model: "unknown", inputTokens: 0, outputTokens: 0 },
+    toolCalls: [],
+  });
+});

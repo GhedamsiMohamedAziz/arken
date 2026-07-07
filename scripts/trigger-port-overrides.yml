@@ -1,0 +1,7 @@
+# Port overrides for the official Trigger.dev self-hosting stack.
+# Their compose publishes postgres on host port 5433, which this platform
+# already uses for its own database — republish on 5434 instead.
+services:
+  postgres:
+    ports: !override
+      - "127.0.0.1:5434:5432"

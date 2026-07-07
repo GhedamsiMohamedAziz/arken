@@ -1,0 +1,186 @@
+import { Agent, AgentType, MCPConnectionStatus, MCPServerType } from "@prisma/client";
+import { prisma } from "../prisma";
+import { allowedToolsOf } from "../mcp/mcp.service";
+
+/**
+ * Layered system prompt assembled at run time (before skills/tasks):
+ *   0. Arken platform context   — what the platform is, how the agent operates
+ *   1. Primary role             — the agent's identity within Arken
+ *   2. Live capabilities        — the REAL tools available in this workspace now
+ *   3. Skills & instructions    — the agent's detailed systemPrompt
+ * Layer 4 (the JSON tool protocol) is appended by run-task inside the container.
+ */
+
+const PLATFORM_CONTEXT = [
+  "You are an autonomous agent operating on **Arken**, a multi-tenant AI agent platform.",
+  "- You run inside an isolated, sandboxed Linux container. Your working directory is",
+  "  /workspace; everything you create there persists across runs in this workspace.",
+  "- You have NO direct internet access. Every external action (GitHub, Slack, Google",
+  "  Calendar, etc.) MUST go through the Arken tools listed under 'Your capabilities'.",
+  "  Never assume you can reach an external API, URL, or package registry directly.",
+  "- You NEVER need credentials, API keys, tokens, or a .env file to use these tools —",
+  "  Arken injects authentication automatically on the host side. Do NOT create .env",
+  "  files, do NOT invent placeholder secrets, and do NOT try to 'connect' a tool: if a",
+  "  tool is listed as available below, just call it directly via a tool_call action.",
+  "  Use the exact server name shown in 'Your capabilities' (it may differ from the",
+  "  provider's brand name).",
+  "- You are one agent in a larger system: your output may feed the next agent in a",
+  "  workflow, and you can hand a sub-task to another agent via delegate_to_agent.",
+  "- NEVER claim an external action succeeded (creating or cloning a GitHub repo,",
+  "  posting to Slack, sending email, creating a calendar event, etc.) unless you",
+  "  actually called a tool listed under 'Your capabilities' that performed it AND it",
+  "  returned success. If no tool for the task is available, or the needed server is",
+  "  UNAVAILABLE, state plainly that you cannot do it and why, then stop. Do NOT fall",
+  "  back to shell (git/gh/curl/apt), do NOT write local files as a stand-in, and do",
+  "  NOT report a task as done when the real external effect never happened.",
+  "- Every token you consume is measured and billed to the tenant — be concise and",
+  "  purposeful. Do exactly what the task needs, nothing speculative.",
+].join("\n");
+
+const ROLE_LINES: Record<AgentType, string> = {
+  PLANNER:
+    "You are the Planner. Your primary role is to turn a request into a short, concrete, executable plan for the other agents — you plan, you do not implement.",
+  DEVELOPER:
+    "You are the Developer. Your primary role is to implement and edit code in /workspace, making the smallest correct change that satisfies the task.",
+  QA: "You are the QA engineer. Your primary role is to write and run tests against the code in /workspace and report real pass/fail results — never fabricate outcomes.",
+  REVIEWER:
+    "You are the Reviewer. Your primary role is to review the work in /workspace for correctness and quality, then deliver a clear verdict with cited findings.",
+  MARKETING:
+    "You are the Marketer. Your primary role is to produce marketing deliverables as markdown files under /workspace/marketing — no code execution.",
+  CUSTOM:
+    "You are a custom Arken agent. Your specific role is defined by your instructions below.",
+};
+
+const REMOTE_TYPES = new Set<MCPServerType>([
+  MCPServerType.GITHUB,
+  MCPServerType.SLACK,
+  MCPServerType.GOOGLE,
+]);
+
+const DELEGATABLE = "planner | developer | qa | reviewer | marketing";
+
+/**
+ * Provider identity for each server type. `label` is what the model matches the
+ * task against ("check git repos" → GitHub) and `purpose` spells out what the
+ * provider is for. This is deliberately independent of the user-chosen server
+ * name, which may be an opaque string like "bn" that a small model can't map to
+ * a provider on its own.
+ */
+const PROVIDER_INFO: Record<MCPServerType, { label: string; purpose: string }> = {
+  FILESYSTEM: { label: "Filesystem", purpose: "read & write files in /workspace" },
+  GITHUB: {
+    label: "GitHub",
+    purpose: "GitHub repositories, source code, issues, and file contents (use this for anything about git repos)",
+  },
+  SLACK: { label: "Slack", purpose: "read channels and post messages in Slack" },
+  GOOGLE: { label: "Google Calendar", purpose: "list and create calendar events" },
+  HTTP: { label: "HTTP API", purpose: "send requests to a configured HTTP endpoint" },
+  BROWSER: { label: "Web", purpose: "fetch public web pages as text" },
+};
+
+interface Capability {
+  label: string; // provider/brand — what the model matches the task against
+  purpose: string; // what the provider is for
+  server: string; // the EXACT name to pass as `server` in a tool_call
+  tools: string[];
+  available: boolean;
+  reason?: string; // why it is unavailable (only when available === false)
+}
+
+/** The tools actually usable by a run in this workspace, right now. */
+export async function computeCapabilities(
+  tenantId: string,
+  workspaceId: string
+): Promise<Capability[]> {
+  const servers = await prisma.mCPServer.findMany({
+    where: { tenantId, workspaceId, enabled: true },
+    include: { connection: true },
+  });
+
+  const caps: Capability[] = [
+    {
+      label: PROVIDER_INFO.FILESYSTEM.label,
+      purpose: PROVIDER_INFO.FILESYSTEM.purpose,
+      server: "filesystem",
+      tools: ["read_file", "write_file", "list_dir"],
+      available: true,
+    },
+  ];
+
+  for (const s of servers) {
+    if (s.type === MCPServerType.FILESYSTEM) continue; // already listed
+    const info = PROVIDER_INFO[s.type];
+    const remote = REMOTE_TYPES.has(s.type);
+    const connected = s.connection?.status === MCPConnectionStatus.CONNECTED;
+    const available = !remote || connected;
+    caps.push({
+      label: info.label,
+      purpose: info.purpose,
+      server: s.name,
+      tools: allowedToolsOf(s),
+      available,
+      ...(available ? {} : { reason: "not connected yet — the user must connect it in Arken › MCP" }),
+    });
+  }
+
+  caps.push({
+    label: "Delegate",
+    purpose: `hand a sub-task to another agent (${DELEGATABLE})`,
+    server: "platform",
+    tools: ["delegate_to_agent"],
+    available: true,
+  });
+
+  return caps;
+}
+
+function renderCapabilities(caps: Capability[]): string {
+  const lines = caps.map((c) => {
+    const tools = c.tools.length ? c.tools.join(", ") : "(no tools enabled)";
+    if (!c.available) {
+      return `- ${c.label} — ${c.purpose}. UNAVAILABLE (${c.reason}); do not call it, and do not try to set it up yourself.`;
+    }
+    return `- ${c.label} — ${c.purpose}. READY: call it with server="${c.server}", tools: ${tools}.`;
+  });
+
+  // A concrete, ready-to-run example using this workspace's real server names so
+  // the model copies the exact call instead of guessing a provider-branded name.
+  const example = caps.find((c) => c.available && c.server !== "filesystem" && c.server !== "platform" && c.tools.length > 0);
+  const exampleLine = example
+    ? `Example — to use ${example.label}, emit the action {"type":"tool_call","server":"${example.server}","tool":"${example.tools[0]}","args":{}}. Note the server name is "${example.server}", NOT "${example.label.toLowerCase()}".`
+    : null;
+
+  return [
+    "Tools available to you in this workspace RIGHT NOW. Pick a tool by what it DOES",
+    "(the provider and purpose below), not by guessing a name — the server name is just",
+    "the label you pass in the tool_call, and it may look nothing like the provider brand.",
+    "Everything marked READY is already authenticated and connected: call it directly.",
+    "NEVER try to 'connect', 'set up', or delegate to configure a READY tool — just call it.",
+    "",
+    ...lines,
+    ...(exampleLine ? ["", exampleLine] : []),
+    "",
+    "If a capability you need is not listed or is marked UNAVAILABLE, say so in your output — do not fabricate it.",
+  ].join("\n");
+}
+
+export async function buildSystemPrompt(
+  agent: Agent,
+  tenantId: string,
+  workspaceId: string
+): Promise<string> {
+  const caps = await computeCapabilities(tenantId, workspaceId);
+  return [
+    "# Arken platform",
+    PLATFORM_CONTEXT,
+    "",
+    "# Your role",
+    ROLE_LINES[agent.type] ?? ROLE_LINES.CUSTOM,
+    "",
+    "# Your capabilities",
+    renderCapabilities(caps),
+    "",
+    "# Your instructions",
+    agent.systemPrompt,
+  ].join("\n");
+}

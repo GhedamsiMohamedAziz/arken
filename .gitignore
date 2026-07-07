@@ -1,0 +1,28 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+!**/.env.example
+
+# Dependencies & build output
+node_modules/
+.next/
+dist/
+*.tsbuildinfo
+
+# Vendored third-party stack (has its own git)
+.trigger-selfhost/
+
+# Trigger.dev build tmp
+backend/.trigger/
+
+# Runtime data (uploads, local volumes)
+backend/data/
+
+# OS / editor noise
+.DS_Store
+*.log
+
+# Local tool state
+.claude/settings.local.json
+.gbrain-source

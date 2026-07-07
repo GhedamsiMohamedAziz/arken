@@ -1,0 +1,503 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum WorkspaceStatus {
+  CREATING
+  RUNNING
+  STOPPED
+  ERROR
+  DELETED
+}
+
+enum RunStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  TIMEOUT
+  CANCELLED
+}
+
+enum AgentType {
+  DEVELOPER
+  QA
+  MARKETING
+  PLANNER
+  REVIEWER
+  CUSTOM
+}
+
+enum RunKind {
+  SINGLE
+  WORKFLOW_STEP
+  DELEGATED
+}
+
+enum RunEventType {
+  RUN_STARTED
+  RUN_PROGRESS
+  LLM_CALL
+  TOOL_CALL
+  FILE_WRITE
+  AGENT_SWITCH
+  RUN_COMPLETED
+  RUN_FAILED
+}
+
+enum WorkflowExecutionStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+enum MCPServerType {
+  FILESYSTEM
+  GITHUB
+  SLACK
+  GOOGLE
+  HTTP
+  BROWSER
+}
+
+enum TriggerRunStatus {
+  PENDING
+  RUNNING
+  SUCCESS
+  FAILED
+  CANCELLED
+}
+
+enum TriggerType {
+  WEBHOOK
+  CRON
+  GMAIL
+  SLACK
+  GITHUB
+  CALENDAR
+  NOTION
+  INTERNAL
+}
+
+enum MCPConnectionStatus {
+  DISCONNECTED
+  PENDING_AUTH
+  CONNECTED
+  ERROR
+  REVOKED
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+// --- Billing (Phase 1: monetization) ---
+enum PlanTier {
+  FREE
+  PRO
+  TEAM
+  ENTERPRISE
+}
+
+enum SubStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELED
+}
+
+enum MeterKind {
+  LLM_TOKENS
+  COMPUTE_MINUTES
+  RUNS
+  SEATS
+}
+
+model Tenant {
+  id           String        @id @default(cuid())
+  name         String
+  slug         String        @unique
+  createdAt    DateTime      @default(now())
+  users        User[]
+  workspaces   Workspace[]
+  runs         Run[]
+  costLogs     CostLog[]
+  subscription Subscription?
+  usageRecords UsageRecord[]
+}
+
+model User {
+  id           String   @id @default(cuid())
+  tenantId     String
+  email        String   @unique
+  passwordHash String
+  role         Role     @default(MEMBER)
+  // Application profile fields (pre-existing app features)
+  name         String
+  title        String   @default("")
+  bio          String   @default("")
+  avatarUrl    String   @default("")
+  coverUrl     String   @default("")
+  preferences  Json     @default("{\"emailNotifications\":true,\"productUpdates\":true,\"weeklyDigest\":false}")
+  createdAt    DateTime @default(now())
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id])
+  workspaces    Workspace[]
+  notifications Notification[]
+
+  @@index([tenantId])
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  tenantId  String
+  userId    String
+  title     String
+  body      String
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, userId])
+}
+
+model Workspace {
+  id           String          @id @default(cuid())
+  tenantId     String
+  userId       String
+  name         String
+  status       WorkspaceStatus @default(CREATING)
+  statusReason String?
+  containerId  String?
+  volumeName   String          @unique
+  lastActiveAt DateTime        @default(now())
+  createdAt    DateTime        @default(now())
+
+  tenant     Tenant      @relation(fields: [tenantId], references: [id])
+  user       User        @relation(fields: [userId], references: [id])
+  agents     Agent[]
+  runs       Run[]
+  workflows  Workflow[]
+  mcpServers MCPServer[]
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
+}
+
+model Agent {
+  id           String    @id @default(cuid())
+  tenantId     String
+  workspaceId  String
+  type         AgentType
+  name         String
+  model        String
+  systemPrompt String    @db.Text
+  createdAt    DateTime  @default(now())
+
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  runs      Run[]
+
+  @@index([tenantId, workspaceId])
+}
+
+model Run {
+  id                  String    @id @default(cuid())
+  tenantId            String
+  workspaceId         String
+  agentId             String
+  status              RunStatus @default(QUEUED)
+  input               String    @db.Text
+  output              String?   @db.Text
+  errorMessage        String?
+  exitCode            Int?
+  inputTokens         Int       @default(0)
+  outputTokens        Int       @default(0)
+  costUsd             Decimal   @default(0) @db.Decimal(12, 6)
+  runTokenHash        String?
+  idempotencyKey      String?
+  kind                RunKind   @default(SINGLE)
+  parentRunId         String?
+  workflowExecutionId String?
+  triggerRunId        String?
+  stepOrder           Int?
+  depth               Int       @default(0)
+  startedAt           DateTime?
+  finishedAt          DateTime?
+  createdAt           DateTime  @default(now())
+
+  tenant            Tenant             @relation(fields: [tenantId], references: [id])
+  workspace         Workspace          @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  agent             Agent              @relation(fields: [agentId], references: [id])
+  costLogs          CostLog[]
+  events            RunEvent[]
+  parentRun         Run?               @relation("RunChildren", fields: [parentRunId], references: [id])
+  childRuns         Run[]              @relation("RunChildren")
+  workflowExecution WorkflowExecution? @relation(fields: [workflowExecutionId], references: [id])
+  triggerRun        TriggerRun?        @relation(fields: [triggerRunId], references: [id])
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@index([workspaceId, createdAt])
+  @@index([parentRunId])
+  @@index([workflowExecutionId])
+  @@index([triggerRunId])
+}
+
+model TriggerRun {
+  id             String           @id @default(cuid())
+  tenantId       String
+  workspaceId    String
+  agentId        String?
+  triggerType    TriggerType
+  source         String
+  status         TriggerRunStatus @default(PENDING)
+  extRunId       String?          @unique
+  dispatchKey    String           @unique
+  retryCount     Int              @default(0)
+  payloadSummary Json
+  errorMessage   String?
+  hookId         String?
+  scheduleId     String?
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  createdAt      DateTime         @default(now())
+
+  runs       Run[]
+  executions WorkflowExecution[]
+  hook       TriggerHook?        @relation(fields: [hookId], references: [id])
+  schedule   TriggerSchedule?    @relation(fields: [scheduleId], references: [id])
+
+  @@index([tenantId, createdAt])
+  @@index([status, createdAt])
+  @@index([triggerType, createdAt])
+  @@index([workspaceId, createdAt])
+}
+
+model TriggerHook {
+  id            String      @id @default(cuid())
+  tenantId      String
+  workspaceId   String
+  agentId       String?
+  workflowId    String?
+  name          String
+  source        TriggerType
+  token         String      @unique
+  inputTemplate String      @db.Text
+  enabled       Boolean     @default(true)
+  createdAt     DateTime    @default(now())
+
+  triggerRuns TriggerRun[]
+
+  @@unique([tenantId, workspaceId, name])
+  @@index([tenantId])
+}
+
+model TriggerSchedule {
+  id            String    @id @default(cuid())
+  tenantId      String
+  workspaceId   String
+  agentId       String?
+  workflowId    String?
+  name          String
+  cron          String
+  input         String    @db.Text
+  enabled       Boolean   @default(true)
+  extScheduleId String?
+  lastFiredAt   DateTime?
+  createdAt     DateTime  @default(now())
+
+  triggerRuns TriggerRun[]
+
+  @@unique([tenantId, workspaceId, name])
+  @@index([tenantId])
+}
+
+model RunEvent {
+  id          String       @id @default(cuid())
+  tenantId    String
+  workspaceId String
+  runId       String
+  seq         Int
+  type        RunEventType
+  payload     Json
+  createdAt   DateTime     @default(now())
+
+  run Run @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, seq])
+  @@index([tenantId, createdAt])
+}
+
+model Workflow {
+  id          String   @id @default(cuid())
+  tenantId    String
+  workspaceId String
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+
+  workspace  Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  steps      WorkflowStep[]
+  executions WorkflowExecution[]
+
+  @@unique([tenantId, workspaceId, name])
+  @@index([tenantId])
+}
+
+model WorkflowStep {
+  id            String    @id @default(cuid())
+  workflowId    String
+  order         Int
+  agentType     AgentType
+  inputTemplate String    @db.Text
+
+  workflow Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+
+  @@unique([workflowId, order])
+}
+
+model WorkflowExecution {
+  id                String                  @id @default(cuid())
+  tenantId          String
+  workspaceId       String
+  workflowId        String
+  status            WorkflowExecutionStatus @default(PENDING)
+  currentStepOrder  Int?
+  input             String                  @db.Text
+  output            String?                 @db.Text
+  errorMessage      String?
+  failedStepOrder   Int?
+  totalInputTokens  Int                     @default(0)
+  totalOutputTokens Int                     @default(0)
+  totalCostUsd      Decimal                 @default(0) @db.Decimal(12, 6)
+  idempotencyKey    String?
+  triggerRunId      String?
+  startedAt         DateTime?
+  finishedAt        DateTime?
+  createdAt         DateTime                @default(now())
+
+  workflow   Workflow    @relation(fields: [workflowId], references: [id])
+  runs       Run[]
+  triggerRun TriggerRun? @relation(fields: [triggerRunId], references: [id])
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, createdAt])
+  @@index([triggerRunId])
+}
+
+model MCPServer {
+  id          String        @id @default(cuid())
+  tenantId    String
+  workspaceId String
+  name        String
+  type        MCPServerType
+  enabled     Boolean       @default(true)
+  config      Json
+  createdAt   DateTime      @default(now())
+
+  workspace  Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  connection MCPConnection?
+
+  @@unique([tenantId, workspaceId, name])
+  @@index([tenantId])
+}
+
+model MCPConnection {
+  id              String              @id @default(cuid())
+  tenantId        String
+  mcpServerId     String              @unique
+  status          MCPConnectionStatus @default(DISCONNECTED)
+  accessTokenEnc  String?
+  refreshTokenEnc String?
+  scopes          String[]
+  expiresAt       DateTime?
+  oauthState      String?
+  codeVerifierEnc String?
+  lastError       String?
+  updatedAt       DateTime            @updatedAt
+  createdAt       DateTime            @default(now())
+
+  server MCPServer @relation(fields: [mcpServerId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+}
+
+model CostLog {
+  id           String   @id @default(cuid())
+  tenantId     String
+  workspaceId  String
+  agentId      String?
+  runId        String
+  provider     String
+  model        String
+  inputTokens  Int
+  outputTokens Int
+  costUsd      Decimal  @db.Decimal(12, 6)
+  createdAt    DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  run    Run    @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@index([workspaceId])
+}
+
+// One subscription per tenant. Stripe is the system of record for money;
+// this row is the local projection that entitlements are read from.
+model Subscription {
+  id                   String    @id @default(cuid())
+  tenantId             String    @unique
+  plan                 PlanTier  @default(FREE)
+  status               SubStatus @default(ACTIVE)
+  stripeCustomerId     String?   @unique
+  stripeSubscriptionId String?   @unique
+  seats                Int       @default(1)
+  currentPeriodStart   DateTime?
+  currentPeriodEnd     DateTime?
+  cancelAtPeriodEnd    Boolean   @default(false)
+  // Customer-set hard spend cap (USD) for the period. Null = plan default.
+  spendCapUsd          Decimal?  @db.Decimal(12, 2)
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+}
+
+// Append-only meter ledger — the billing source of truth (never bill from a
+// mutable counter). Written at the metering choke points in Phase 2; the table
+// ships now so the migration is complete. `idempotencyKey` makes writes safe
+// under gateway/runner retries; `reportedToStripe` is flipped by the reporter.
+model UsageRecord {
+  id               String    @id @default(cuid())
+  tenantId         String
+  meter            MeterKind
+  quantity         Decimal   @db.Decimal(20, 6)
+  costUsd          Decimal   @default(0) @db.Decimal(12, 6)
+  periodStart      DateTime
+  idempotencyKey   String    @unique
+  reportedToStripe Boolean   @default(false)
+  createdAt        DateTime  @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, meter, periodStart])
+  @@index([reportedToStripe])
+}
+
+// Stripe webhook idempotency store — id is the Stripe event.id. A processed
+// event is recorded here so duplicate deliveries are ignored.
+model WebhookEvent {
+  id          String   @id
+  type        String
+  processedAt DateTime @default(now())
+}

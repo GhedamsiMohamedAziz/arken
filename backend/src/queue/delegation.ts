@@ -1,0 +1,115 @@
+import { AgentType, RunEventType, RunKind, RunStatus } from "@prisma/client";
+import { Prisma } from "@prisma/client";
+import { prisma } from "../prisma";
+import { config } from "../config";
+import { logger } from "../logger";
+import { HttpError } from "../middleware/error";
+import { emit } from "../events/event.service";
+import { ensureAgentForType } from "../workflows/workflow.service";
+import { RunTokenContext } from "../llm/tokens";
+import { executeRunNow, remainingBudgetMs } from "./runner";
+
+export interface DelegationResult {
+  childRunId: string;
+  status: RunStatus;
+  output: string | null;
+  error: string | null;
+}
+
+/**
+ * delegate_to_agent [P1] — the ONE dynamic agent-to-agent tool (§4).
+ * Executes a child run in the SAME container, bounded by server-side
+ * guardrails; the child's cost rolls up into the parent's totals.
+ */
+export async function executeDelegation(
+  ctx: RunTokenContext,
+  input: { agentType: string; task: string }
+): Promise<DelegationResult> {
+  const parent = await prisma.run.findFirst({
+    where: { id: ctx.runId, tenantId: ctx.tenantId },
+    include: { agent: { select: { id: true } } },
+  });
+  if (!parent || parent.status !== RunStatus.RUNNING) {
+    throw new HttpError(409, "INVALID_STATE", "Parent run is not running.");
+  }
+
+  // Guardrails — enforced server-side, never trusted from the runtime.
+  if (parent.depth >= config.MAX_DELEGATION_DEPTH) {
+    throw new HttpError(
+      422,
+      "DELEGATION_LIMIT",
+      `Maximum delegation depth (${config.MAX_DELEGATION_DEPTH}) reached.`
+    );
+  }
+  const childCount = await prisma.run.count({ where: { parentRunId: parent.id } });
+  if (childCount >= config.MAX_CHILD_RUNS_PER_RUN) {
+    throw new HttpError(
+      422,
+      "DELEGATION_LIMIT",
+      `Maximum child runs per run (${config.MAX_CHILD_RUNS_PER_RUN}) reached.`
+    );
+  }
+
+  const agentType = input.agentType.toUpperCase() as AgentType;
+  if (!Object.values(AgentType).includes(agentType) || agentType === AgentType.CUSTOM) {
+    throw new HttpError(422, "VALIDATION_ERROR", `Invalid delegation agentType "${input.agentType}".`);
+  }
+
+  const budget = remainingBudgetMs(parent.id);
+  const childTimeout = Math.max(10_000, (budget ?? 60_000) - 5_000);
+
+  const agent = await ensureAgentForType(ctx.tenantId, ctx.workspaceId, agentType);
+  const child = await prisma.run.create({
+    data: {
+      tenantId: ctx.tenantId,
+      workspaceId: ctx.workspaceId,
+      agentId: agent.id,
+      status: RunStatus.QUEUED,
+      input: input.task,
+      kind: RunKind.DELEGATED,
+      parentRunId: parent.id,
+      depth: parent.depth + 1,
+    },
+  });
+
+  await emit({
+    tenantId: ctx.tenantId,
+    workspaceId: ctx.workspaceId,
+    runId: parent.id,
+    type: RunEventType.AGENT_SWITCH,
+    payload: {
+      fromAgentId: parent.agentId,
+      toAgentId: agent.id,
+      childRunId: child.id,
+      depth: child.depth,
+    },
+  });
+
+  logger.info(
+    { tenantId: ctx.tenantId, parentRunId: parent.id, childRunId: child.id, agentType },
+    "delegation started"
+  );
+
+  // Child executes on the parent's budget — no extra queue slot.
+  await executeRunNow(child.id, childTimeout);
+
+  const finished = await prisma.run.findUnique({ where: { id: child.id } });
+  if (!finished) throw new HttpError(500, "INTERNAL", "Child run disappeared.");
+
+  // Roll child tokens/cost up into the parent (§4).
+  await prisma.run.update({
+    where: { id: parent.id },
+    data: {
+      inputTokens: { increment: finished.inputTokens },
+      outputTokens: { increment: finished.outputTokens },
+      costUsd: { increment: new Prisma.Decimal(finished.costUsd) },
+    },
+  });
+
+  return {
+    childRunId: finished.id,
+    status: finished.status,
+    output: finished.output,
+    error: finished.errorMessage,
+  };
+}

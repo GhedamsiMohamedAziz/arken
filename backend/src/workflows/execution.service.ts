@@ -1,0 +1,376 @@
+import {
+  Prisma,
+  Run,
+  RunKind,
+  RunStatus,
+  WorkflowExecution,
+  WorkflowExecutionStatus,
+} from "@prisma/client";
+import { prisma } from "../prisma";
+import { config } from "../config";
+import { logger } from "../logger";
+import { HttpError, notFound } from "../middleware/error";
+import { enqueueWork, executeRunNow, requestCancel } from "../queue/runner";
+import { completeTriggerFromExecution } from "../triggerdev/ingest.service";
+import { renderTemplate } from "./template";
+import { ensureAgentForType, getWorkflow } from "./workflow.service";
+import { stopWorkspaceIfIdle } from "../services/workspace.service";
+import { notifyWorkspaceOwner } from "../services/notification.service";
+
+export interface StepRunSummary {
+  runId: string;
+  stepOrder: number;
+  agentName: string;
+  agentType: string;
+  status: RunStatus;
+  output: string | null;
+  errorMessage: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface PublicExecution {
+  id: string;
+  workflowId: string;
+  workflowName?: string;
+  workspaceId: string;
+  status: WorkflowExecutionStatus;
+  currentStepOrder: number | null;
+  input: string;
+  output: string | null;
+  errorMessage: string | null;
+  failedStepOrder: number | null;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCostUsd: number;
+  startedAt: string | null;
+  finishedAt: string | null;
+  createdAt: string;
+  steps?: StepRunSummary[];
+}
+
+type ExecutionWithName = WorkflowExecution & { workflow?: { name: string } | null };
+
+export function toPublicExecution(
+  exec: ExecutionWithName,
+  steps?: StepRunSummary[]
+): PublicExecution {
+  return {
+    id: exec.id,
+    workflowId: exec.workflowId,
+    workflowName: exec.workflow?.name,
+    workspaceId: exec.workspaceId,
+    status: exec.status,
+    currentStepOrder: exec.currentStepOrder,
+    input: exec.input,
+    output: exec.output,
+    errorMessage: exec.errorMessage,
+    failedStepOrder: exec.failedStepOrder,
+    totalInputTokens: exec.totalInputTokens,
+    totalOutputTokens: exec.totalOutputTokens,
+    totalCostUsd: Number(exec.totalCostUsd),
+    startedAt: exec.startedAt?.toISOString() ?? null,
+    finishedAt: exec.finishedAt?.toISOString() ?? null,
+    createdAt: exec.createdAt.toISOString(),
+    ...(steps ? { steps } : {}),
+  };
+}
+
+/* Cancellation flags for running executions (P1). */
+const cancelFlags = new Set<string>();
+
+export async function createExecution(
+  tenantId: string,
+  workflowId: string,
+  input: { input: string; idempotencyKey?: string; triggerRunId?: string }
+): Promise<{ execution: PublicExecution; replayed: boolean }> {
+  const workflow = await getWorkflow(tenantId, workflowId); // 404 cross-tenant
+  if (workflow.steps.length === 0) {
+    throw new HttpError(422, "VALIDATION_ERROR", "Workflow has no steps.");
+  }
+
+  if (input.idempotencyKey) {
+    const existing = await prisma.workflowExecution.findFirst({
+      where: { tenantId, idempotencyKey: input.idempotencyKey },
+    });
+    if (existing) return { execution: toPublicExecution(existing), replayed: true };
+  }
+
+  let exec: WorkflowExecution;
+  try {
+    exec = await prisma.workflowExecution.create({
+      data: {
+        tenantId,
+        workspaceId: workflow.workspaceId,
+        workflowId: workflow.id,
+        status: WorkflowExecutionStatus.PENDING,
+        input: input.input,
+        idempotencyKey: input.idempotencyKey ?? null,
+        triggerRunId: input.triggerRunId ?? null,
+      },
+    });
+  } catch (err) {
+    if (
+      err instanceof Prisma.PrismaClientKnownRequestError &&
+      err.code === "P2002" &&
+      input.idempotencyKey
+    ) {
+      const existing = await prisma.workflowExecution.findFirst({
+        where: { tenantId, idempotencyKey: input.idempotencyKey },
+      });
+      if (existing) return { execution: toPublicExecution(existing), replayed: true };
+    }
+    throw err;
+  }
+
+  // One tenant queue slot for the whole execution (§3.5).
+  enqueueWork(tenantId, `workflow-execution:${exec.id}`, () => runExecution(exec.id));
+  return { execution: toPublicExecution(exec), replayed: false };
+}
+
+async function runExecution(executionId: string): Promise<void> {
+  const exec = await prisma.workflowExecution.findUnique({
+    where: { id: executionId },
+    include: { workflow: { include: { steps: true } } },
+  });
+  if (!exec || exec.status !== WorkflowExecutionStatus.PENDING) return;
+
+  const log = logger.child({
+    tenantId: exec.tenantId,
+    workspaceId: exec.workspaceId,
+    executionId,
+  });
+
+  const steps = [...exec.workflow.steps].sort((a, b) => a.order - b.order);
+  const deadline = Date.now() + config.WORKFLOW_MAX_DURATION_MIN * 60_000;
+
+  let finalStatus: WorkflowExecutionStatus = WorkflowExecutionStatus.FAILED;
+  let output: string | null = null;
+  let errorMessage: string | null = null;
+  let failedStepOrder: number | null = null;
+
+  await prisma.workflowExecution.update({
+    where: { id: executionId },
+    data: { status: WorkflowExecutionStatus.RUNNING, startedAt: new Date() },
+  });
+
+  try {
+    let previousOutput = "";
+
+    for (const step of steps) {
+      if (cancelFlags.has(executionId)) {
+        finalStatus = WorkflowExecutionStatus.CANCELLED;
+        errorMessage = "Cancelled by user.";
+        break;
+      }
+
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        finalStatus = WorkflowExecutionStatus.FAILED;
+        errorMessage = `Workflow exceeded ${config.WORKFLOW_MAX_DURATION_MIN} minutes.`;
+        failedStepOrder = step.order;
+        break;
+      }
+
+      await prisma.workflowExecution.update({
+        where: { id: executionId },
+        data: { currentStepOrder: step.order },
+      });
+
+      const agent = await ensureAgentForType(exec.tenantId, exec.workspaceId, step.agentType);
+      const rendered = renderTemplate(step.inputTemplate, {
+        input: exec.input,
+        previousOutput,
+      });
+
+      const run = await prisma.run.create({
+        data: {
+          tenantId: exec.tenantId,
+          workspaceId: exec.workspaceId,
+          agentId: agent.id,
+          status: RunStatus.QUEUED,
+          input: rendered,
+          kind: RunKind.WORKFLOW_STEP,
+          workflowExecutionId: executionId,
+          stepOrder: step.order,
+        },
+      });
+
+      const stepTimeout = Math.min(config.RUN_DEFAULT_TIMEOUT_MS, remaining);
+      log.info({ runId: run.id, stepOrder: step.order }, "workflow step starting");
+      await executeRunNow(run.id, stepTimeout);
+
+      const finished = (await prisma.run.findUnique({ where: { id: run.id } })) as Run;
+      if (finished.status === RunStatus.SUCCEEDED) {
+        previousOutput = finished.output ?? "";
+        continue;
+      }
+
+      // Fail-fast (§3.3)
+      finalStatus =
+        finished.status === RunStatus.CANCELLED || cancelFlags.has(executionId)
+          ? WorkflowExecutionStatus.CANCELLED
+          : WorkflowExecutionStatus.FAILED;
+      errorMessage =
+        finished.errorMessage ?? `Step ${step.order} ended with status ${finished.status}.`;
+      failedStepOrder = step.order;
+      break;
+    }
+
+    if (
+      failedStepOrder === null &&
+      finalStatus !== WorkflowExecutionStatus.CANCELLED &&
+      errorMessage === null
+    ) {
+      finalStatus = WorkflowExecutionStatus.SUCCEEDED;
+      output = steps.length > 0 ? await lastStepOutput(executionId) : "";
+    }
+  } catch (err) {
+    finalStatus = WorkflowExecutionStatus.FAILED;
+    errorMessage = err instanceof Error ? err.message.slice(0, 2000) : "Execution failed.";
+    log.error({ err }, "workflow execution error");
+  } finally {
+    // Aggregate totals from the step runs (§3.4).
+    const totals = await prisma.run.aggregate({
+      where: { workflowExecutionId: executionId },
+      _sum: { inputTokens: true, outputTokens: true, costUsd: true },
+    });
+
+    await prisma.workflowExecution
+      .update({
+        where: { id: executionId },
+        data: {
+          status: finalStatus,
+          output,
+          errorMessage,
+          failedStepOrder,
+          currentStepOrder: null,
+          totalInputTokens: totals._sum.inputTokens ?? 0,
+          totalOutputTokens: totals._sum.outputTokens ?? 0,
+          totalCostUsd: totals._sum.costUsd ?? new Prisma.Decimal(0),
+          finishedAt: new Date(),
+        },
+      })
+      .catch((err) => log.error({ err }, "failed to persist execution result"));
+
+    if (exec.triggerRunId) {
+      await completeTriggerFromExecution(exec.triggerRunId, finalStatus, errorMessage);
+    }
+    if (config.STOP_WORKSPACE_AFTER_RUN) {
+      await stopWorkspaceIfIdle(exec.workspaceId);
+    }
+    const wfName = exec.workflow.name;
+    if (finalStatus === WorkflowExecutionStatus.SUCCEEDED) {
+      await notifyWorkspaceOwner(exec.workspaceId, `Workflow "${wfName}" succeeded`,
+        `All ${steps.length} steps completed.`);
+    } else if (finalStatus === WorkflowExecutionStatus.FAILED) {
+      await notifyWorkspaceOwner(exec.workspaceId, `Workflow "${wfName}" failed`,
+        errorMessage ? `Step ${failedStepOrder ?? "?"}: ${errorMessage}` : "See the execution for details.");
+    }
+    cancelFlags.delete(executionId);
+    log.info({ status: finalStatus }, "workflow execution finished");
+  }
+}
+
+async function lastStepOutput(executionId: string): Promise<string> {
+  const last = await prisma.run.findFirst({
+    where: { workflowExecutionId: executionId, status: RunStatus.SUCCEEDED },
+    orderBy: { stepOrder: "desc" },
+    select: { output: true },
+  });
+  return last?.output ?? "";
+}
+
+/* ---------- Reads ---------- */
+
+async function stepSummaries(executionId: string): Promise<StepRunSummary[]> {
+  const runs = await prisma.run.findMany({
+    where: { workflowExecutionId: executionId },
+    include: { agent: { select: { name: true, type: true } } },
+    orderBy: { stepOrder: "asc" },
+  });
+  return runs.map((r) => ({
+    runId: r.id,
+    stepOrder: r.stepOrder ?? 0,
+    agentName: r.agent.name,
+    agentType: r.agent.type,
+    status: r.status,
+    output: r.output,
+    errorMessage: r.errorMessage,
+    inputTokens: r.inputTokens,
+    outputTokens: r.outputTokens,
+    costUsd: Number(r.costUsd),
+    startedAt: r.startedAt?.toISOString() ?? null,
+    finishedAt: r.finishedAt?.toISOString() ?? null,
+  }));
+}
+
+export async function getExecution(tenantId: string, id: string): Promise<PublicExecution> {
+  const exec = await prisma.workflowExecution.findFirst({
+    where: { id, tenantId },
+    include: { workflow: { select: { name: true } } },
+  });
+  if (!exec) throw notFound();
+  return toPublicExecution(exec, await stepSummaries(exec.id));
+}
+
+export async function listExecutions(
+  tenantId: string,
+  filters: { workspaceId?: string; cursor?: string; limit: number }
+): Promise<{ executions: PublicExecution[]; nextCursor: string | null }> {
+  const rows = await prisma.workflowExecution.findMany({
+    where: {
+      tenantId,
+      ...(filters.workspaceId ? { workspaceId: filters.workspaceId } : {}),
+    },
+    include: { workflow: { select: { name: true } } },
+    orderBy: { createdAt: "desc" },
+    take: filters.limit + 1,
+    ...(filters.cursor ? { cursor: { id: filters.cursor }, skip: 1 } : {}),
+  });
+  const hasMore = rows.length > filters.limit;
+  const page = hasMore ? rows.slice(0, filters.limit) : rows;
+  return {
+    executions: page.map((e) => toPublicExecution(e)),
+    nextCursor: hasMore ? page[page.length - 1].id : null,
+  };
+}
+
+/** Cancel [P1]: cancels the current step's run and skips the rest. */
+export async function cancelExecution(tenantId: string, id: string): Promise<PublicExecution> {
+  const exec = await prisma.workflowExecution.findFirst({ where: { id, tenantId } });
+  if (!exec) throw notFound();
+
+  if (
+    exec.status !== WorkflowExecutionStatus.PENDING &&
+    exec.status !== WorkflowExecutionStatus.RUNNING
+  ) {
+    throw new HttpError(409, "INVALID_STATE", `Execution is already ${exec.status}.`);
+  }
+
+  cancelFlags.add(id);
+
+  if (exec.status === WorkflowExecutionStatus.PENDING) {
+    await prisma.workflowExecution.update({
+      where: { id },
+      data: {
+        status: WorkflowExecutionStatus.CANCELLED,
+        errorMessage: "Cancelled before execution.",
+        finishedAt: new Date(),
+      },
+    });
+  } else {
+    const activeRun = await prisma.run.findFirst({
+      where: {
+        workflowExecutionId: id,
+        status: { in: [RunStatus.QUEUED, RunStatus.RUNNING] },
+      },
+    });
+    if (activeRun) await requestCancel(activeRun.id);
+  }
+
+  return getExecution(tenantId, id);
+}

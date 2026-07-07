@@ -1,0 +1,118 @@
+import { Router, Response } from "express";
+import { AgentType } from "@prisma/client";
+import { z } from "zod";
+import { AuthedRequest, requireAuth } from "../middleware/auth";
+import { validateBody, validateQuery } from "../middleware/error";
+import { config } from "../config";
+import {
+  createWorkflow,
+  deleteWorkflow,
+  getWorkflow,
+  listWorkflows,
+  toPublicWorkflow,
+} from "./workflow.service";
+import {
+  cancelExecution,
+  createExecution,
+  getExecution,
+  listExecutions,
+} from "./execution.service";
+
+/* ---------- /api/workspaces/:id/workflows ---------- */
+
+export const workspaceWorkflowsRouter = Router();
+workspaceWorkflowsRouter.use(requireAuth);
+
+const CreateWorkflowSchema = z.object({
+  name: z.string().trim().min(2).max(80),
+  description: z.string().trim().max(500).optional(),
+  steps: z
+    .array(
+      z.object({
+        order: z.number().int().min(1).max(config.WORKFLOW_MAX_STEPS),
+        agentType: z.enum(AgentType),
+        inputTemplate: z.string().trim().min(1).max(20_000),
+      })
+    )
+    .min(1)
+    .max(config.WORKFLOW_MAX_STEPS),
+});
+
+workspaceWorkflowsRouter.post(
+  "/:id/workflows",
+  validateBody(CreateWorkflowSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const workflow = await createWorkflow(req.auth!.tenantId, String(req.params.id), req.body);
+    res.status(201).json({ workflow });
+  }
+);
+
+workspaceWorkflowsRouter.get(
+  "/:id/workflows",
+  async (req: AuthedRequest, res: Response) => {
+    res.json({ workflows: await listWorkflows(req.auth!.tenantId, String(req.params.id)) });
+  }
+);
+
+/* ---------- /api/workflows ---------- */
+
+export const workflowsRouter = Router();
+workflowsRouter.use(requireAuth);
+
+workflowsRouter.get("/:id", async (req: AuthedRequest, res: Response) => {
+  const wf = await getWorkflow(req.auth!.tenantId, String(req.params.id));
+  res.json({ workflow: toPublicWorkflow(wf) });
+});
+
+workflowsRouter.delete("/:id", async (req: AuthedRequest, res: Response) => {
+  await deleteWorkflow(req.auth!.tenantId, String(req.params.id));
+  res.json({ message: "Workflow deleted." });
+});
+
+const CreateExecutionSchema = z.object({
+  input: z.string().trim().min(1).max(100_000),
+  idempotencyKey: z.string().trim().min(1).max(200).optional(),
+});
+
+workflowsRouter.post(
+  "/:id/executions",
+  validateBody(CreateExecutionSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const { execution, replayed } = await createExecution(
+      req.auth!.tenantId,
+      String(req.params.id),
+      req.body
+    );
+    res
+      .status(replayed ? 200 : 202)
+      .json({ executionId: execution.id, status: execution.status });
+  }
+);
+
+/* ---------- /api/workflow-executions ---------- */
+
+export const workflowExecutionsRouter = Router();
+workflowExecutionsRouter.use(requireAuth);
+
+const ListExecutionsSchema = z.object({
+  workspaceId: z.string().optional(),
+  cursor: z.string().optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+workflowExecutionsRouter.get(
+  "/",
+  validateQuery(ListExecutionsSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const query = res.locals.query as z.infer<typeof ListExecutionsSchema>;
+    res.json(await listExecutions(req.auth!.tenantId, query));
+  }
+);
+
+workflowExecutionsRouter.get("/:id", async (req: AuthedRequest, res: Response) => {
+  res.json({ execution: await getExecution(req.auth!.tenantId, String(req.params.id)) });
+});
+
+workflowExecutionsRouter.post("/:id/cancel", async (req: AuthedRequest, res: Response) => {
+  res.json({ execution: await cancelExecution(req.auth!.tenantId, String(req.params.id)) });
+});

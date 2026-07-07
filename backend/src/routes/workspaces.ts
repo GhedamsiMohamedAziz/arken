@@ -1,0 +1,105 @@
+import { Router, Response } from "express";
+import { AgentType } from "@prisma/client";
+import { z } from "zod";
+import { AuthedRequest, requireAuth } from "../middleware/auth";
+import { validateBody } from "../middleware/error";
+import {
+  createWorkspace,
+  deleteWorkspace,
+  getWorkspaceDetail,
+  listWorkspaces,
+  startWorkspace,
+  stopWorkspace,
+} from "../services/workspace.service";
+import { createAgent, listAgents } from "../services/agent.service";
+import { createRun } from "../services/run.service";
+
+export const workspacesRouter = Router();
+
+workspacesRouter.use(requireAuth);
+
+const CreateWorkspaceSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(2, "Name must be at least 2 characters.")
+    .max(50)
+    .regex(/^[a-zA-Z0-9][a-zA-Z0-9 _-]*$/, "Use letters, numbers, spaces, - and _ only."),
+});
+
+workspacesRouter.post(
+  "/",
+  validateBody(CreateWorkspaceSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const ws = await createWorkspace(req.auth!.tenantId, req.auth!.userId, req.body.name);
+    res.status(201).json({ workspace: ws });
+  }
+);
+
+workspacesRouter.get("/", async (req: AuthedRequest, res: Response) => {
+  res.json({ workspaces: await listWorkspaces(req.auth!.tenantId) });
+});
+
+workspacesRouter.get("/:id", async (req: AuthedRequest, res: Response) => {
+  res.json({ workspace: await getWorkspaceDetail(req.auth!.tenantId, String(req.params.id)) });
+});
+
+workspacesRouter.post("/:id/start", async (req: AuthedRequest, res: Response) => {
+  res.json({ workspace: await startWorkspace(req.auth!.tenantId, String(req.params.id)) });
+});
+
+workspacesRouter.post("/:id/stop", async (req: AuthedRequest, res: Response) => {
+  res.json({ workspace: await stopWorkspace(req.auth!.tenantId, String(req.params.id)) });
+});
+
+workspacesRouter.delete("/:id", async (req: AuthedRequest, res: Response) => {
+  const purge = req.query.purge === "true";
+  await deleteWorkspace(req.auth!.tenantId, String(req.params.id), purge);
+  res.json({ message: "Workspace deleted." });
+});
+
+/* ---------- Agents ---------- */
+
+workspacesRouter.get("/:id/agents", async (req: AuthedRequest, res: Response) => {
+  res.json({ agents: await listAgents(req.auth!.tenantId, String(req.params.id)) });
+});
+
+const CreateAgentSchema = z.object({
+  name: z.string().trim().min(2).max(50),
+  model: z.string().trim().min(1).max(100),
+  systemPrompt: z.string().trim().min(10).max(20_000),
+  type: z.enum(AgentType).optional(),
+});
+
+workspacesRouter.post(
+  "/:id/agents",
+  validateBody(CreateAgentSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const agent = await createAgent(req.auth!.tenantId, String(req.params.id), req.body);
+    res.status(201).json({ agent });
+  }
+);
+
+/* ---------- Run creation ---------- */
+
+const CreateRunSchema = z.object({
+  agentId: z.string().min(1),
+  input: z.string().trim().min(1).max(100_000),
+  timeoutMs: z.number().int().positive().optional(),
+});
+
+workspacesRouter.post(
+  "/:id/runs",
+  validateBody(CreateRunSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const idempotencyKey = req.headers["idempotency-key"];
+    const { run, replayed } = await createRun(req.auth!.tenantId, {
+      workspaceId: String(req.params.id),
+      agentId: req.body.agentId,
+      input: req.body.input,
+      timeoutMs: req.body.timeoutMs,
+      idempotencyKey: typeof idempotencyKey === "string" ? idempotencyKey : undefined,
+    });
+    res.status(replayed ? 200 : 202).json({ runId: run.id, status: run.status });
+  }
+);

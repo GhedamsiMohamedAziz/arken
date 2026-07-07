@@ -1,0 +1,828 @@
+'use client'
+
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useSearchParams } from 'next/navigation'
+import {
+  ArrowsClockwiseIcon,
+  CheckCircleIcon,
+  CircleNotchIcon,
+  DotsThreeIcon,
+  FolderIcon,
+  GithubLogoIcon,
+  GlobeIcon,
+  GoogleLogoIcon,
+  SlackLogoIcon,
+  LinkIcon,
+  PencilSimpleIcon,
+  PlugsConnectedIcon,
+  PlusIcon,
+  TrashIcon,
+  WarningCircleIcon,
+} from '@phosphor-icons/react'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent } from '@/components/ui/card'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
+import { Switch } from '@/components/ui/switch'
+import { Reveal } from '@/components/reveal'
+import {
+  phase2Api,
+  platformApi,
+  type MCPServer,
+  type MCPServerType,
+  type Workspace,
+} from '@/lib/platform-api'
+import { cn } from '@/lib/utils'
+
+const TYPE_META: Record<MCPServerType, { icon: typeof GlobeIcon; hint: string }> = {
+  FILESYSTEM: { icon: FolderIcon, hint: 'Local — read/write files, jailed to /workspace' },
+  GITHUB: { icon: GithubLogoIcon, hint: 'Remote — OAuth required, executed host-side' },
+  SLACK: { icon: SlackLogoIcon, hint: 'Remote — OAuth required, executed host-side' },
+  GOOGLE: { icon: GoogleLogoIcon, hint: 'Google Calendar — OAuth required, executed host-side' },
+  HTTP: { icon: GlobeIcon, hint: 'Remote — JSON requests against a base URL' },
+  BROWSER: { icon: GlobeIcon, hint: 'Remote — fetches web pages as text' },
+}
+
+// OAuth providers get a fixed, recognizable name (one per workspace) so agents
+// and the UI always show the real provider instead of an arbitrary label.
+const CANONICAL_NAME: Partial<Record<MCPServerType, string>> = {
+  GITHUB: 'github',
+  SLACK: 'slack',
+  GOOGLE: 'google-calendar',
+}
+
+const DEFAULT_TOOLS: Record<MCPServerType, string> = {
+  FILESYSTEM: 'read_file, write_file, list_dir',
+  GITHUB: 'list_repos, get_repo, create_repo, list_issues, create_issue, get_file, search_code',
+  SLACK: 'list_channels, read_channel, post_message',
+  GOOGLE: 'list_events, create_event',
+  HTTP: 'request',
+  BROWSER: 'fetch_page',
+}
+
+// Provider picker tiles for the Add dialog (order = display order).
+const PROVIDERS: { type: MCPServerType; label: string; kind: string }[] = [
+  { type: 'GITHUB', label: 'GitHub', kind: 'OAuth' },
+  { type: 'SLACK', label: 'Slack', kind: 'OAuth' },
+  { type: 'GOOGLE', label: 'Google Calendar', kind: 'OAuth' },
+  { type: 'FILESYSTEM', label: 'Filesystem', kind: 'Local' },
+  { type: 'HTTP', label: 'HTTP API', kind: 'Custom URL' },
+  { type: 'BROWSER', label: 'Browser', kind: 'Remote' },
+]
+
+const STATUS_STYLE: Record<string, string> = {
+  LOCAL: 'bg-sky-500/10 text-sky-700 dark:text-sky-400',
+  CONNECTED: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+  PENDING_AUTH: 'bg-amber-500/10 text-amber-700 dark:text-amber-400',
+  DISCONNECTED: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400',
+  ERROR: 'bg-red-500/10 text-red-700 dark:text-red-400',
+  REVOKED: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400',
+}
+
+// Colored tile behind each provider's logo in the card header.
+const PROVIDER_TILE: Record<MCPServerType, string> = {
+  FILESYSTEM: 'bg-sky-500/10 text-sky-600 dark:text-sky-400',
+  GITHUB: 'bg-foreground/5 text-foreground',
+  SLACK: 'bg-[#4A154B]/10 text-[#4A154B] dark:text-[#e0b3e2]',
+  GOOGLE: 'bg-blue-500/10 text-blue-600 dark:text-blue-400',
+  HTTP: 'bg-violet-500/10 text-violet-600 dark:text-violet-400',
+  BROWSER: 'bg-teal-500/10 text-teal-600 dark:text-teal-400',
+}
+
+// Compact "in 3d" / "12h ago" style relative time for token expiry.
+function formatRelative(iso: string): string {
+  const diffMs = new Date(iso).getTime() - Date.now()
+  const abs = Math.abs(diffMs)
+  const mins = Math.round(abs / 60000)
+  const hours = Math.round(abs / 3_600_000)
+  const days = Math.round(abs / 86_400_000)
+  const value = days >= 1 ? `${days}d` : hours >= 1 ? `${hours}h` : `${mins}m`
+  return diffMs >= 0 ? `in ${value}` : `${value} ago`
+}
+
+export default function McpPage() {
+  const searchParams = useSearchParams()
+  const [workspaces, setWorkspaces] = useState<Workspace[] | null>(null)
+  const [workspaceId, setWorkspaceId] = useState('')
+  const [servers, setServers] = useState<MCPServer[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+
+  const [addOpen, setAddOpen] = useState(false)
+  const [name, setName] = useState('')
+  const [type, setType] = useState<MCPServerType>('GITHUB')
+  const [baseUrl, setBaseUrl] = useState('')
+  const [tools, setTools] = useState(DEFAULT_TOOLS.GITHUB)
+  const [creating, setCreating] = useState(false)
+  const [addError, setAddError] = useState<string | null>(null)
+
+  const [pending, setPending] = useState<string | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<MCPServer | null>(null)
+
+  // Rename dialog
+  const [renameTarget, setRenameTarget] = useState<MCPServer | null>(null)
+  const [renameValue, setRenameValue] = useState('')
+  const [renameError, setRenameError] = useState<string | null>(null)
+
+  async function handleRename(e: FormEvent) {
+    e.preventDefault()
+    if (!renameTarget) return
+    setRenameError(null)
+    setPending(renameTarget.id)
+    try {
+      await phase2Api.renameMcpServer(renameTarget.id, renameValue.trim())
+      setRenameTarget(null)
+      await load()
+    } catch (err) {
+      setRenameError(err instanceof Error ? err.message : 'Unable to rename server.')
+    } finally {
+      setPending(null)
+    }
+  }
+
+  // OAuth redirect feedback (?connected= / ?error=)
+  useEffect(() => {
+    const connected = searchParams.get('connected')
+    const err = searchParams.get('error')
+    if (connected) setNotice(`“${connected}” connected via OAuth.`)
+    if (err) setError(err)
+  }, [searchParams])
+
+  useEffect(() => {
+    platformApi
+      .listWorkspaces()
+      .then(({ workspaces }) => {
+        setWorkspaces(workspaces)
+        if (workspaces.length > 0) setWorkspaceId((prev) => prev || workspaces[0].id)
+      })
+      .catch((err) =>
+        setError(err instanceof Error ? err.message : 'Unable to load workspaces.'),
+      )
+  }, [])
+
+  const load = useCallback(async () => {
+    if (!workspaceId) return
+    try {
+      const { servers } = await phase2Api.listMcpServers(workspaceId)
+      setServers(servers)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load MCP servers.')
+    }
+  }, [workspaceId])
+
+  useEffect(() => {
+    setServers(null)
+    load()
+  }, [load])
+
+  // Poll while an OAuth connect is pending (the user is on the provider tab).
+  useEffect(() => {
+    const hasPending = servers?.some((s) => s.connection.status === 'PENDING_AUTH')
+    if (!hasPending) return
+    const timer = setInterval(load, 3_000)
+    return () => clearInterval(timer)
+  }, [servers, load])
+
+  async function handleAdd(e: FormEvent) {
+    e.preventDefault()
+    setAddError(null)
+    setCreating(true)
+    try {
+      await phase2Api.createMcpServer(workspaceId, {
+        name: CANONICAL_NAME[type] ?? name.trim(),
+        type,
+        config: type === 'HTTP' ? { baseUrl: baseUrl.trim() } : {},
+        allowedTools: tools
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+      })
+      setAddOpen(false)
+      setName('')
+      await load()
+    } catch (err) {
+      setAddError(err instanceof Error ? err.message : 'Unable to add server.')
+    } finally {
+      setCreating(false)
+    }
+  }
+
+  async function handleConnect(server: MCPServer) {
+    setPending(server.id)
+    setError(null)
+    try {
+      const { authorizeUrl } = await phase2Api.connectMcpServer(server.id)
+      window.open(authorizeUrl, '_blank', 'noopener')
+      await load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to start OAuth flow.')
+    } finally {
+      setPending(null)
+    }
+  }
+
+  async function handleToggle(server: MCPServer, enabled: boolean) {
+    setPending(server.id)
+    try {
+      await phase2Api.setMcpEnabled(server.id, enabled)
+      await load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update server.')
+    } finally {
+      setPending(null)
+    }
+  }
+
+  async function handleDelete() {
+    if (!deleteTarget) return
+    setPending(deleteTarget.id)
+    try {
+      await phase2Api.deleteMcpServer(deleteTarget.id)
+      setDeleteTarget(null)
+      await load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete server.')
+    } finally {
+      setPending(null)
+    }
+  }
+
+  /* ---- Add-dialog derived state ---- */
+  const isOAuth = CANONICAL_NAME[type] !== undefined
+  const effectiveName = CANONICAL_NAME[type] ?? name
+  const availableTools = DEFAULT_TOOLS[type].split(',').map((t) => t.trim()).filter(Boolean)
+  const selectedTools = new Set(tools.split(',').map((t) => t.trim()).filter(Boolean))
+  const canSubmit =
+    effectiveName.trim().length >= 2 &&
+    selectedTools.size > 0 &&
+    (type !== 'HTTP' || baseUrl.trim().length > 4)
+
+  function toggleTool(tool: string) {
+    const set = new Set(tools.split(',').map((t) => t.trim()).filter(Boolean))
+    if (set.has(tool)) set.delete(tool)
+    else set.add(tool)
+    setTools(Array.from(set).join(', '))
+  }
+
+  function pickProvider(t: MCPServerType) {
+    setType(t)
+    setTools(DEFAULT_TOOLS[t])
+    setAddError(null)
+  }
+
+  return (
+    <Reveal className="space-y-6">
+      <div data-reveal className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">MCP servers</h1>
+          <p className="text-muted-foreground mt-1 text-sm">
+            Tools your agents can call — remote connections are OAuth-only
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <Select value={workspaceId} onValueChange={setWorkspaceId}>
+            <SelectTrigger className="w-48">
+              <SelectValue placeholder="Workspace" />
+            </SelectTrigger>
+            <SelectContent>
+              {(workspaces ?? []).map((ws) => (
+                <SelectItem key={ws.id} value={ws.id}>
+                  {ws.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Button onClick={() => setAddOpen(true)} disabled={!workspaceId}>
+            <PlusIcon />
+            Add server
+          </Button>
+        </div>
+      </div>
+
+      {notice && (
+        <Alert data-reveal className="border-emerald-500/30 text-emerald-700 dark:text-emerald-400 [&>svg]:text-emerald-600">
+          <PlugsConnectedIcon weight="fill" />
+          <AlertDescription className="text-inherit">{notice}</AlertDescription>
+        </Alert>
+      )}
+      {error && (
+        <Alert variant="destructive" data-reveal>
+          <WarningCircleIcon />
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
+
+      {servers !== null && servers.length > 0 && (
+        <div data-reveal className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
+          <span className="text-muted-foreground">
+            <span className="text-foreground font-semibold">{servers.length}</span>{' '}
+            {servers.length === 1 ? 'server' : 'servers'}
+          </span>
+          <span className="text-muted-foreground flex items-center gap-1.5">
+            <span className="size-1.5 rounded-full bg-emerald-500" />
+            <span className="text-foreground font-semibold">
+              {servers.filter((s) => s.connection.status === 'CONNECTED').length}
+            </span>{' '}
+            connected
+          </span>
+          <span className="text-muted-foreground flex items-center gap-1.5">
+            <span className="size-1.5 rounded-full bg-amber-500" />
+            <span className="text-foreground font-semibold">
+              {servers.filter((s) => s.connection.status === 'PENDING_AUTH').length}
+            </span>{' '}
+            pending auth
+          </span>
+          <span className="text-muted-foreground flex items-center gap-1.5">
+            <span className="size-1.5 rounded-full bg-sky-500" />
+            <span className="text-foreground font-semibold">
+              {servers.filter((s) => s.enabled).length}
+            </span>{' '}
+            enabled
+          </span>
+        </div>
+      )}
+
+      {servers === null ? (
+        <div data-reveal className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          {[0, 1, 2].map((i) => (
+            <Skeleton key={i} className="h-52 w-full rounded-2xl" />
+          ))}
+        </div>
+      ) : servers.length === 0 ? (
+        <Card data-reveal>
+          <CardContent className="flex min-h-64 flex-col items-center justify-center gap-1 text-center">
+            <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-2xl">
+              <PlugsConnectedIcon className="size-6" />
+            </div>
+            <h2 className="mt-4 text-lg font-semibold">No MCP servers</h2>
+            <p className="text-muted-foreground max-w-sm text-sm">
+              Add a GitHub, Slack or Google server and connect it with OAuth so your
+              agents can use its tools.
+            </p>
+            <Button className="mt-4" onClick={() => setAddOpen(true)}>
+              <PlusIcon />
+              Add server
+            </Button>
+          </CardContent>
+        </Card>
+      ) : (
+        <div data-reveal className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          {servers.map((server) => {
+            const meta = TYPE_META[server.type]
+            const status = server.connection.status
+            const isRemote = ['GITHUB', 'SLACK', 'GOOGLE'].includes(server.type)
+            const connected = status === 'CONNECTED'
+            const busy = pending === server.id
+            return (
+              <div
+                key={server.id}
+                className={cn(
+                  'bg-card ring-foreground/10 flex flex-col rounded-2xl p-5 ring-1 transition-shadow hover:shadow-md',
+                  !server.enabled && 'opacity-60',
+                )}
+              >
+                {/* Header */}
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div
+                      className={cn(
+                        'flex size-10 shrink-0 items-center justify-center rounded-xl',
+                        PROVIDER_TILE[server.type],
+                      )}
+                    >
+                      <meta.icon className="size-5" weight="fill" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="truncate font-mono text-sm font-semibold">
+                        {server.name}
+                      </div>
+                      <div className="text-muted-foreground text-xs capitalize">
+                        {server.type.toLowerCase()}
+                      </div>
+                    </div>
+                  </div>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label="More"
+                        disabled={pending !== null}
+                      >
+                        <DotsThreeIcon weight="bold" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      {isRemote && connected && (
+                        <DropdownMenuItem onSelect={() => handleConnect(server)}>
+                          <ArrowsClockwiseIcon />
+                          Reconnect (refresh access)
+                        </DropdownMenuItem>
+                      )}
+                      <DropdownMenuItem
+                        onSelect={() => {
+                          setRenameTarget(server)
+                          setRenameValue(server.name)
+                          setRenameError(null)
+                        }}
+                      >
+                        <PencilSimpleIcon />
+                        Rename
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        variant="destructive"
+                        onSelect={() => setDeleteTarget(server)}
+                      >
+                        <TrashIcon />
+                        {connected ? 'Disconnect & delete' : 'Delete'}
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
+
+                {/* Status */}
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  <Badge className={cn('border-0 font-medium', STATUS_STYLE[status])}>
+                    <span
+                      className={cn(
+                        'size-1.5 rounded-full bg-current',
+                        status === 'PENDING_AUTH' && 'animate-pulse',
+                      )}
+                    />
+                    {status.replaceAll('_', ' ').toLowerCase()}
+                  </Badge>
+                  {connected && server.connection.expiresAt && (
+                    <span className="text-muted-foreground text-xs">
+                      token expires {formatRelative(server.connection.expiresAt)}
+                    </span>
+                  )}
+                  {connected && server.connection.scopes.length > 0 && (
+                    <span className="text-muted-foreground text-xs">
+                      · {server.connection.scopes.length} scope
+                      {server.connection.scopes.length > 1 ? 's' : ''}
+                    </span>
+                  )}
+                </div>
+                {server.connection.lastError && (
+                  <p className="text-destructive mt-2 line-clamp-2 text-xs">
+                    {server.connection.lastError}
+                  </p>
+                )}
+
+                {/* Tools */}
+                <div className="mt-3 flex flex-1 flex-wrap content-start gap-1">
+                  {server.allowedTools.length === 0 ? (
+                    <span className="text-muted-foreground text-xs">No tools enabled</span>
+                  ) : (
+                    <>
+                      {server.allowedTools.slice(0, 6).map((tool) => (
+                        <span
+                          key={tool}
+                          className="bg-muted rounded-full px-2 py-0.5 font-mono text-[11px]"
+                        >
+                          {tool}
+                        </span>
+                      ))}
+                      {server.allowedTools.length > 6 && (
+                        <span className="text-muted-foreground px-1 text-[11px]">
+                          +{server.allowedTools.length - 6}
+                        </span>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                {/* Footer */}
+                <div className="mt-4 flex items-center justify-between border-t pt-3">
+                  <label className="text-muted-foreground flex cursor-pointer items-center gap-2 text-xs">
+                    <Switch
+                      checked={server.enabled}
+                      disabled={pending !== null}
+                      onCheckedChange={(v: boolean) => handleToggle(server, v)}
+                    />
+                    {server.enabled ? 'Enabled' : 'Disabled'}
+                  </label>
+                  {isRemote && !connected ? (
+                    <Button size="sm" disabled={pending !== null} onClick={() => handleConnect(server)}>
+                      {busy ? <CircleNotchIcon className="animate-spin" /> : <LinkIcon />}
+                      Connect
+                    </Button>
+                  ) : connected ? (
+                    <span className="flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                      <CheckCircleIcon weight="fill" className="size-4" />
+                      Ready for agents
+                    </span>
+                  ) : (
+                    <span className="text-muted-foreground flex items-center gap-1 text-xs">
+                      <FolderIcon className="size-3.5" />
+                      In-container
+                    </span>
+                  )}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Add dialog */}
+      <Dialog open={addOpen} onOpenChange={setAddOpen}>
+        <DialogContent className="sm:max-w-2xl">
+          <form onSubmit={handleAdd}>
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2.5">
+                <span className={cn('flex size-7 items-center justify-center rounded-lg', PROVIDER_TILE[type])}>
+                  {(() => {
+                    const I = TYPE_META[type].icon
+                    return <I className="size-4" weight="fill" />
+                  })()}
+                </span>
+                Add MCP server
+              </DialogTitle>
+              <DialogDescription>{TYPE_META[type].hint}</DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-5 py-4">
+              {addError && (
+                <Alert variant="destructive">
+                  <WarningCircleIcon />
+                  <AlertDescription>{addError}</AlertDescription>
+                </Alert>
+              )}
+
+              {/* Provider picker */}
+              <div className="space-y-2">
+                <Label>Provider</Label>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {PROVIDERS.map((p) => {
+                    const I = TYPE_META[p.type].icon
+                    const active = type === p.type
+                    return (
+                      <button
+                        key={p.type}
+                        type="button"
+                        onClick={() => pickProvider(p.type)}
+                        className={cn(
+                          'flex items-center gap-2.5 rounded-xl p-2.5 text-left ring-1 transition-all',
+                          active
+                            ? 'bg-primary/10 ring-primary/40 shadow-sm'
+                            : 'bg-background/40 ring-foreground/10 hover:bg-muted/50',
+                        )}
+                      >
+                        <span className={cn('flex size-8 shrink-0 items-center justify-center rounded-lg', PROVIDER_TILE[p.type])}>
+                          <I className="size-4" weight="fill" />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-medium">{p.label}</span>
+                          <span className="text-muted-foreground block text-[11px]">{p.kind}</span>
+                        </span>
+                        {active && <CheckCircleIcon weight="fill" className="text-primary size-4 shrink-0" />}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* Name + connection */}
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="mcp-name">Name</Label>
+                  {isOAuth ? (
+                    <div className="bg-muted/50 ring-foreground/10 flex h-9 items-center gap-2 rounded-lg px-3 ring-1">
+                      <span className={cn('flex size-5 items-center justify-center rounded', PROVIDER_TILE[type])}>
+                        {(() => {
+                          const I = TYPE_META[type].icon
+                          return <I className="size-3" weight="fill" />
+                        })()}
+                      </span>
+                      <span className="font-mono text-sm font-medium">{CANONICAL_NAME[type]}</span>
+                      <Badge className="bg-primary/10 text-primary ml-auto border-0 text-[10px]">fixed</Badge>
+                    </div>
+                  ) : (
+                    <Input
+                      id="mcp-name"
+                      value={name}
+                      onChange={(e) =>
+                        setName(
+                          e.target.value
+                            .toLowerCase()
+                            .replace(/[^a-z0-9_-]+/g, '-')
+                            .replace(/^-+/, ''),
+                        )
+                      }
+                      placeholder="e.g. my-http-api"
+                      required
+                      minLength={2}
+                    />
+                  )}
+                  <p className="text-muted-foreground text-xs">
+                    {isOAuth
+                      ? 'Fixed name for this provider — agents recognize it automatically.'
+                      : 'Use lowercase letters, numbers, - and _ only.'}
+                  </p>
+                </div>
+
+                {type === 'HTTP' ? (
+                  <div className="space-y-2">
+                    <Label htmlFor="mcp-url">Base URL</Label>
+                    <Input
+                      id="mcp-url"
+                      type="url"
+                      value={baseUrl}
+                      onChange={(e) => setBaseUrl(e.target.value)}
+                      placeholder="https://api.example.com"
+                      required
+                    />
+                    <p className="text-muted-foreground text-xs">JSON requests are sent against this base URL.</p>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <Label>Connection</Label>
+                    <div className="text-muted-foreground flex h-9 items-center gap-2 rounded-lg border border-dashed px-3 text-xs">
+                      {isOAuth ? (
+                        <>
+                          <LinkIcon className="size-3.5" /> OAuth — authorize after creation
+                        </>
+                      ) : type === 'FILESYSTEM' ? (
+                        <>
+                          <FolderIcon className="size-3.5" /> Local — jailed to /workspace
+                        </>
+                      ) : (
+                        <>
+                          <GlobeIcon className="size-3.5" /> Remote — no auth
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Allowed tools — toggle chips */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <Label>Allowed tools</Label>
+                  <span className="text-muted-foreground text-[11px]">
+                    {selectedTools.size} of {availableTools.length} enabled
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {availableTools.map((t) => {
+                    const on = selectedTools.has(t)
+                    return (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => toggleTool(t)}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-mono text-xs ring-1 transition-colors',
+                          on
+                            ? 'bg-primary/10 text-primary ring-primary/30'
+                            : 'text-muted-foreground ring-foreground/15 hover:bg-muted',
+                        )}
+                      >
+                        {on ? (
+                          <CheckCircleIcon weight="fill" className="size-3" />
+                        ) : (
+                          <span className="size-3 rounded-full border border-current opacity-40" />
+                        )}
+                        {t}
+                      </button>
+                    )
+                  })}
+                </div>
+                <p className="text-muted-foreground text-xs">
+                  {isOAuth
+                    ? 'No API keys or PATs — connect with OAuth after creation. Agents may only call enabled tools.'
+                    : 'Agents may only call the tools enabled here.'}
+                </p>
+              </div>
+            </div>
+
+            <DialogFooter>
+              <Button type="button" variant="ghost" onClick={() => setAddOpen(false)} disabled={creating}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={creating || !canSubmit}>
+                {creating && <CircleNotchIcon className="animate-spin" />}
+                Add {PROVIDERS.find((p) => p.type === type)?.label ?? ''} server
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Rename dialog */}
+      <Dialog open={renameTarget !== null} onOpenChange={(o) => !o && setRenameTarget(null)}>
+        <DialogContent>
+          <form onSubmit={handleRename}>
+            <DialogHeader>
+              <DialogTitle>Rename “{renameTarget?.name}”</DialogTitle>
+              <DialogDescription>
+                Agents reference this server by its name in tool calls. Renaming keeps
+                the OAuth connection intact.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-2 py-4">
+              {renameError && (
+                <Alert variant="destructive">
+                  <WarningCircleIcon />
+                  <AlertDescription>{renameError}</AlertDescription>
+                </Alert>
+              )}
+              <Label htmlFor="rename-input">Name</Label>
+              <Input
+                id="rename-input"
+                value={renameValue}
+                onChange={(e) =>
+                  setRenameValue(
+                    e.target.value
+                      .toLowerCase()
+                      .replace(/[^a-z0-9_-]+/g, '-')
+                      .replace(/^-+/, ''),
+                  )
+                }
+                required
+                minLength={2}
+                autoFocus
+              />
+              <p className="text-muted-foreground text-xs">
+                Lowercase letters, numbers, - and _.
+              </p>
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="ghost" onClick={() => setRenameTarget(null)}>
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                disabled={
+                  pending !== null ||
+                  renameValue.trim().length < 2 ||
+                  renameValue === renameTarget?.name
+                }
+              >
+                Rename
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete confirmation */}
+      <AlertDialog open={deleteTarget !== null} onOpenChange={(o) => !o && setDeleteTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Disconnect and delete “{deleteTarget?.name}”?</AlertDialogTitle>
+            <AlertDialogDescription>
+              OAuth access is revoked with the provider (best-effort) and stored
+              tokens are deleted.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleDelete}
+              className="bg-destructive text-white hover:bg-destructive/90"
+            >
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </Reveal>
+  )
+}

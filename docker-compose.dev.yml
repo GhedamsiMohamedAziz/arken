@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: platform-postgres
+    environment:
+      POSTGRES_USER: platform
+      POSTGRES_PASSWORD: platform
+      POSTGRES_DB: platform
+    ports:
+      - "5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U platform -d platform"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Build target for the agent runtime image (docker compose --profile build build)
+  opencode-runtime:
+    build: ./docker/opencode-runtime
+    image: opencode-runtime:latest
+    profiles: ["build"]
+    command: ["true"]
+
+  # Optional: run the backend itself in a container (docker compose --profile full up).
+  # NOTE: mounting /var/run/docker.sock is root-equivalent on the host — see README.
+  backend:
+    build: ./backend
+    profiles: ["full"]
+    ports:
+      - "3001:3001"
+      - "4001:4001"
+    environment:
+      DATABASE_URL: postgresql://platform:platform@postgres:5432/platform
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      MOCK_LLM: ${MOCK_LLM:-0}
+      LLM_GATEWAY_URL: http://host.docker.internal:4001
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - uploads:/app/data/uploads
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  uploads:
