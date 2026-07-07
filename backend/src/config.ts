@@ -124,8 +124,11 @@ const EnvSchema = z.object({
   // Master switch for on-demand provisioning. Absent → enabled in dev, disabled
   // in production (surfaced as config.activepiecesProvisionEnabled below).
   ACTIVEPIECES_PROVISION_ENABLED: z.string().optional(),
-  // Docker image for the per-tenant instances (already cached locally).
-  ACTIVEPIECES_IMAGE: z.string().default("activepieces/activepieces:latest"),
+  // Docker image for the per-tenant instances. Pin a known version: the MCP
+  // token endpoint (POST /mcp-server/token) and the /mcp Streamable-HTTP
+  // transport exist from 0.86.x; `latest` on this host is 0.82.0 where that
+  // endpoint 404s. Bump deliberately, not implicitly via `latest`.
+  ACTIVEPIECES_IMAGE: z.string().default("activepieces/activepieces:0.86.1"),
   // Inclusive host-port range Arken allocates instances from. Must NOT overlap
   // the standalone AP on :8091.
   ACTIVEPIECES_PORT_RANGE: z.string().default("8100-8199"),

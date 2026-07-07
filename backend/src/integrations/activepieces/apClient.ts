@@ -112,6 +112,13 @@ function pickString(obj: unknown, ...keys: string[]): string | undefined {
   return undefined;
 }
 
+/** Some AP responses wrap the payload in a `{ data: … }` envelope. */
+function unwrap(body: unknown): unknown {
+  return body && typeof body === "object" && "data" in (body as Record<string, unknown>)
+    ? (body as { data: unknown }).data
+    : body;
+}
+
 function authOf(body: unknown): ApAuthResult {
   const token = pickString(body, "token");
   if (!token) {
@@ -224,24 +231,39 @@ export async function mintMcpToken(args: {
   jwt: string;
   projectId: string;
 }): Promise<ApMcpToken> {
-  // The AP web UI reads the project's MCP server (which carries its static
-  // `token`) via GET; the older POST /token route 404s on current images.
-  const path = `/api/v1/projects/${encodeURIComponent(args.projectId)}/mcp-server`;
-  const { ok, body, status } = await apFetch(args.baseUrl, path, {
+  const project = encodeURIComponent(args.projectId);
+  // 0.86.x issues a proper MCP OAuth bearer (the one the /mcp Streamable-HTTP
+  // endpoint accepts) via POST /mcp-server/token → { mcpToken, mcpServerUrl }.
+  const mint = await apFetch(args.baseUrl, `/api/v1/projects/${project}/mcp-server/token`, {
+    method: "POST",
+    jwt: args.jwt,
+    body: {},
+  });
+  if (mint.ok) {
+    const env = unwrap(mint.body);
+    const token = pickString(env, "mcpToken", "token");
+    if (token) {
+      logger.info({ baseUrl: trimBase(args.baseUrl) }, "minted activepieces mcp token");
+      return { token, mcpServerUrl: pickString(env, "mcpServerUrl", "url", "serverUrl") };
+    }
+  } else if (mint.status !== 404) {
+    throw new HttpError(502, "AP_MCP_TOKEN_FAILED", `Activepieces MCP token mint returned HTTP ${mint.status}.`);
+  }
+
+  // Fallback for older images (pre-0.86) that lack /token: read the server's
+  // static token via GET.
+  const { ok, body, status } = await apFetch(args.baseUrl, `/api/v1/projects/${project}/mcp-server`, {
     method: "GET",
     jwt: args.jwt,
   });
   if (!ok) {
     throw new HttpError(502, "AP_MCP_TOKEN_FAILED", `Activepieces MCP server lookup returned HTTP ${status}.`);
   }
-  const envelope =
-    body && typeof body === "object" && "data" in (body as Record<string, unknown>)
-      ? (body as { data: unknown }).data
-      : body;
-  const token = pickString(envelope, "token", "mcpToken");
+  const env = unwrap(body);
+  const token = pickString(env, "mcpToken", "token");
   if (!token) {
     throw new HttpError(502, "AP_MCP_TOKEN_FAILED", "Activepieces MCP token response had no token.");
   }
-  logger.info({ baseUrl: trimBase(args.baseUrl) }, "minted activepieces mcp token");
-  return { token, mcpServerUrl: pickString(envelope, "mcpServerUrl", "url", "serverUrl") };
+  logger.info({ baseUrl: trimBase(args.baseUrl) }, "read activepieces mcp token");
+  return { token, mcpServerUrl: pickString(env, "mcpServerUrl", "url", "serverUrl") };
 }
