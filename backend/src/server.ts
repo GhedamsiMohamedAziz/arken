@@ -4,10 +4,15 @@ import { logger } from "./logger";
 import { prisma } from "./prisma";
 import { createApp } from "./app";
 import { createGatewayApp } from "./llm/gateway";
+import { seedModelPricing } from "./llm/pricing";
 import { initRunner, shutdownRunner } from "./queue/runner";
 import { startLocalScheduler, stopLocalScheduler } from "./triggerdev/scheduler";
 
 async function main(): Promise<void> {
+  // Model catalog defaults (create-only — admin edits are never overwritten).
+  await seedModelPricing();
+  logger.info("model pricing catalog seeded");
+
   const app = createApp();
   const gateway = createGatewayApp();
 

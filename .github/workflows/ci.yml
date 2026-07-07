@@ -23,6 +23,24 @@ jobs:
       - run: npx prisma validate
       - run: npx tsc --noEmit
 
+  backend-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+      - run: npx prisma generate
+      # No DATABASE_URL in this job: DB-backed suites self-skip
+      # (describe.skipIf), only pure unit tests run.
+      - run: npx vitest run
+
   frontend:
     runs-on: ubuntu-latest
     defaults:
@@ -39,5 +57,20 @@ jobs:
       - run: npx tsc --noEmit -p tsconfig.json
       - run: npm run lint
 
-  # Phase B ajoutera : vitest (unit plans/metering/pricing) + e2e.sh avec
-  # services Postgres/Docker + chaos test (kill backend pendant e2e-phase2).
+  frontend-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run test
+
+  # Reste Phase B : e2e.sh avec services Postgres/Docker + chaos test
+  # (kill backend pendant e2e-phase2).

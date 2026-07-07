@@ -1,7 +1,24 @@
 import { Agent, AgentType } from "@prisma/client";
 import { prisma } from "../prisma";
 import { HttpError, notFound } from "../middleware/error";
+import { getEnabledModels } from "../llm/pricing";
 import { getWorkspace } from "./workspace.service";
+
+/**
+ * An agent's model must exist AND be enabled in the ModelPricing catalog —
+ * otherwise its runs would hit the gateway's UNKNOWN_MODEL gate (or a
+ * disabled, unpriced model). 422 lists the valid options.
+ */
+async function assertValidModel(model: string): Promise<void> {
+  const validModels = await getEnabledModels();
+  if (!validModels.includes(model)) {
+    throw new HttpError(
+      422,
+      "UNKNOWN_MODEL",
+      `Model "${model}" is not available. Valid models: ${validModels.join(", ")}.`
+    );
+  }
+}
 
 export interface PublicAgent {
   id: string;
@@ -49,6 +66,7 @@ export async function updateAgent(
   fields: { name?: string; model?: string; systemPrompt?: string }
 ): Promise<PublicAgent> {
   const agent = await getAgent(tenantId, agentId);
+  if (fields.model !== undefined) await assertValidModel(fields.model.trim());
   const updated = await prisma.agent.update({
     where: { id: agent.id },
     data: {
@@ -79,6 +97,7 @@ export async function createAgent(
   input: { name: string; model: string; systemPrompt: string; type?: AgentType }
 ): Promise<PublicAgent> {
   await getWorkspace(tenantId, workspaceId);
+  await assertValidModel(input.model);
   const agent = await prisma.agent.create({
     data: {
       tenantId,

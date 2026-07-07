@@ -4,8 +4,14 @@ import { z } from "zod";
 import { config } from "../config";
 import { prisma } from "../prisma";
 import { AuthedRequest, requireAuth } from "../middleware/auth";
-import { validateQuery } from "../middleware/error";
-import { getTriggerRunDetail, listTriggerRuns } from "./admin.service";
+import { validateBody, validateQuery } from "../middleware/error";
+import {
+  createModelPricing,
+  getTriggerRunDetail,
+  listModelPricing,
+  listTriggerRuns,
+  updateModelPricing,
+} from "./admin.service";
 
 /**
  * Platform-admin guard: the authenticated user's email must be listed in
@@ -86,3 +92,49 @@ adminRouter.get(
 adminRouter.get("/triggerdev/runs/:id", async (req: AuthedRequest, res: Response) => {
   res.json(await getTriggerRunDetail(String(req.params.id)));
 });
+
+/* ---------- Model catalog (ModelPricing) ---------- */
+
+const ModelCreateSchema = z.object({
+  model: z.string().min(1).max(200).transform((s) => s.trim()),
+  provider: z.enum(["anthropic", "openai"]),
+  inputPerMTokUsd: z.number().min(0).max(1_000_000),
+  outputPerMTokUsd: z.number().min(0).max(1_000_000),
+  enabled: z.boolean().default(true),
+});
+
+const ModelUpdateSchema = z
+  .object({
+    provider: z.enum(["anthropic", "openai"]).optional(),
+    inputPerMTokUsd: z.number().min(0).max(1_000_000).optional(),
+    outputPerMTokUsd: z.number().min(0).max(1_000_000).optional(),
+    enabled: z.boolean().optional(),
+  })
+  .refine((v) => Object.values(v).some((x) => x !== undefined), {
+    message: "At least one field is required.",
+  });
+
+/** GET /api/admin/models — full catalog, disabled models included. */
+adminRouter.get("/models", async (_req: AuthedRequest, res: Response) => {
+  res.json({ models: await listModelPricing() });
+});
+
+/** POST /api/admin/models — add a model to the catalog. */
+adminRouter.post(
+  "/models",
+  validateBody(ModelCreateSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const body = req.body as z.infer<typeof ModelCreateSchema>;
+    res.status(201).json({ model: await createModelPricing(body) });
+  }
+);
+
+/** PATCH /api/admin/models/:id — edit pricing / provider / enabled. */
+adminRouter.patch(
+  "/models/:id",
+  validateBody(ModelUpdateSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const body = req.body as z.infer<typeof ModelUpdateSchema>;
+    res.json({ model: await updateModelPricing(String(req.params.id), body) });
+  }
+);

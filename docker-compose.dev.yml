@@ -16,12 +16,60 @@ services:
       timeout: 3s
       retries: 10
 
+  # Durable run queue (BullMQ) + run-log pub/sub for multi-node SSE.
+  redis:
+    image: redis:7-alpine
+    container_name: platform-redis
+    ports:
+      # Host port 6390 (6379 is often taken by other local stacks).
+      # Match backend/.env: REDIS_URL=redis://localhost:6390
+      - "6390:6379"
+    volumes:
+      - redisdata:/data
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   # Build target for the agent runtime image (docker compose --profile build build)
   opencode-runtime:
     build: ./docker/opencode-runtime
     image: opencode-runtime:latest
     profiles: ["build"]
     command: ["true"]
+
+  # Hardened Docker access (docker compose -f docker-compose.dev.yml --profile hardened up -d).
+  # Least-privilege filter in front of /var/run/docker.sock: only the API
+  # sections the backend actually uses are allowed; everything else is denied
+  # by the proxy's deny-by-default. Point the backend at it with
+  # DOCKER_HOST=tcp://localhost:2375 in backend/.env. NOT started by default —
+  # the dev default remains the direct socket. See ARCHITECTURE.md §H.
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3
+    container_name: platform-docker-proxy
+    profiles: ["hardened"]
+    environment:
+      # Allowed API sections (matches backend/src/lib/docker.ts usage)
+      CONTAINERS: 1      # create/inspect/list/remove containers
+      EXEC: 1            # run-task execution inside workspace containers
+      VOLUMES: 1         # per-workspace volumes
+      NETWORKS: 1        # agents-net / agents-internal
+      IMAGES: 1          # ensureImage (pull alpine/socat, runtime image)
+      POST: 1            # write operations for the sections above
+      ALLOW_START: 1     # POST /containers/*/start
+      ALLOW_STOP: 1      # POST /containers/*/stop
+      ALLOW_RESTARTS: 1  # POST /containers/*/(restart|stop|kill)
+      # Everything else stays at the proxy's deny-by-default (0):
+      # AUTH, BUILD, COMMIT, CONFIGS, DISTRIBUTION, INFO, NODES, PLUGINS,
+      # SECRETS, SERVICES, SESSION, SWARM, SYSTEM, TASKS, ...
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      # Loopback only — never expose the proxy beyond the host.
+      - "127.0.0.1:2375:2375"
+    restart: unless-stopped
 
   # Optional: run the backend itself in a container (docker compose --profile full up).
   # NOTE: mounting /var/run/docker.sock is root-equivalent on the host — see README.
@@ -38,6 +86,7 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       MOCK_LLM: ${MOCK_LLM:-0}
       LLM_GATEWAY_URL: http://host.docker.internal:4001
+      REDIS_URL: redis://redis:6379
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - uploads:/app/data/uploads
@@ -46,7 +95,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
 volumes:
   pgdata:
+  redisdata:
   uploads:

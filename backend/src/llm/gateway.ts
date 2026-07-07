@@ -9,7 +9,13 @@ import { LLMProvider } from "./provider";
 import { AnthropicProvider } from "./anthropic";
 import { OpenAIProvider } from "./openai";
 import { OllamaProvider } from "./ollama";
-import { computeCostUsd, inferProvider, pricingFor } from "./pricing";
+import {
+  computeCostUsd,
+  inferProvider,
+  ProviderName,
+  ResolvedPricing,
+  resolvePricing,
+} from "./pricing";
 import { resolveRunToken, RunTokenContext } from "./tokens";
 import { emit } from "../events/event.service";
 import { RunEventType, MeterKind } from "@prisma/client";
@@ -31,13 +37,13 @@ const MessagesSchema = z.object({
   maxTokens: z.number().int().positive().max(32_000).default(4_096),
 });
 
-function selectProvider(model: string): LLMProvider {
+function selectProvider(model: string, resolvedProvider?: ProviderName): LLMProvider {
   // Temporary local override — real local inference for every call.
   if (config.LLM_OVERRIDE === "ollama") {
     return new OllamaProvider(config.OLLAMA_BASE_URL, config.OLLAMA_MODEL);
   }
 
-  const providerName = pricingFor(model)?.provider ?? inferProvider(model);
+  const providerName = resolvedProvider ?? inferProvider(model);
   if (providerName === "anthropic") {
     if (!config.ANTHROPIC_API_KEY) {
       throw new HttpError(502, "PROVIDER_UNAVAILABLE", "ANTHROPIC_API_KEY is not configured.");
@@ -110,7 +116,30 @@ export function createGatewayApp(): Express {
       await assertSpendCapNotExceeded(ctx.tenantId);
 
       const body = req.body as z.infer<typeof MessagesSchema>;
-      const provider = selectProvider(body.model);
+
+      // Pricing resolution BEFORE the provider is called. Unknown models are
+      // never billed $0: with quota enforcement on they are rejected outright;
+      // otherwise they are billed at the most expensive known model's rates.
+      const isLocalOverride = config.LLM_OVERRIDE === "ollama";
+      let pricing: ResolvedPricing | null = null;
+      if (!isLocalOverride) {
+        pricing = await resolvePricing(body.model);
+        if (!pricing.known) {
+          if (config.BILLING_ENFORCE_QUOTAS) {
+            throw new HttpError(
+              422,
+              "UNKNOWN_MODEL",
+              `Unknown model "${body.model}" — it has no pricing entry. A platform admin must add it to the model catalog first.`
+            );
+          }
+          logger.warn(
+            { model: body.model, runId: ctx.runId, billedAs: pricing.billedAs },
+            "unknown model — billing at the most expensive known model's rates"
+          );
+        }
+      }
+
+      const provider = selectProvider(body.model, pricing?.provider);
 
       const llmStartedAt = Date.now();
       const result = await provider.complete({
@@ -122,12 +151,10 @@ export function createGatewayApp(): Express {
 
       const isLocal = provider.name === "ollama";
       const recordedModel = isLocal ? result.model : body.model;
-      const costUsd = isLocal
-        ? 0
-        : computeCostUsd(body.model, result.inputTokens, result.outputTokens);
-      if (!isLocal && !pricingFor(body.model)) {
-        logger.warn({ model: body.model, runId: ctx.runId }, "unknown model — cost recorded as 0");
-      }
+      const costUsd =
+        isLocal || !pricing
+          ? 0
+          : computeCostUsd(pricing, result.inputTokens, result.outputTokens);
 
       const costDecimal = new Prisma.Decimal(costUsd);
       const [costLogRow] = await prisma.$transaction([

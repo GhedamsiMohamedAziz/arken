@@ -1,9 +1,20 @@
-import PQueue from "p-queue";
+import { randomUUID } from "crypto";
+import { DelayedError, Job, Queue, Worker } from "bullmq";
 import { RunStatus, WorkspaceStatus } from "@prisma/client";
 import { prisma } from "../prisma";
 import { config } from "../config";
 import { logger } from "../logger";
-import { execTask, gatewayUrlFor, killExec, listPlatformContainers, stopContainer } from "../lib/docker";
+import PQueue from "p-queue";
+import {
+  execTask,
+  gatewayUrlFor,
+  getContainerState,
+  killExec,
+  listPlatformContainers,
+  stopContainer,
+} from "../lib/docker";
+import { bullConnection, closeRedis, NODE_ID, publisher, subscriber } from "./redis";
+import { runtimeLimitsFor } from "./limits";
 import { mintRunToken, revokeRunToken } from "../llm/tokens";
 import { ensureWorkspaceRunning, stopWorkspaceIfIdle, touchWorkspace } from "../services/workspace.service";
 import { emit, finishRunEvents, pruneOldEvents, shutdownEvents } from "../events/event.service";
@@ -13,7 +24,13 @@ import { buildSystemPrompt } from "../agents/prompt";
 import { RunEventType, RunKind, MeterKind } from "@prisma/client";
 import { concurrencyLimitFor, recordUsage } from "../billing/metering";
 
-/* ---------- Live log bus (feeds the SSE stream) ---------- */
+/* ---------- Live log bus (feeds the SSE stream) ----------
+ *
+ * Dual-path: the in-memory bus stays the primary, zero-latency path for
+ * same-node subscribers; every event is ALSO published on Redis pub/sub
+ * (channel `run-logs:<runId>`), and subscribers listen to both, so an SSE
+ * endpoint on another node still sees the lines (multi-node ready).
+ * Messages carry the origin NODE_ID — a node ignores its own Redis echo. */
 
 export type LogEvent =
   | { type: "log"; line: string }
@@ -28,6 +45,8 @@ interface Channel {
 const REPLAY_LINES = 100;
 const channels = new Map<string, Channel>();
 
+const LOG_CHANNEL_PREFIX = "run-logs:";
+
 function channel(runId: string): Channel {
   let ch = channels.get(runId);
   if (!ch) {
@@ -37,23 +56,85 @@ function channel(runId: string): Channel {
   return ch;
 }
 
-function appendLog(runId: string, line: string): void {
+/** Deliver an event to the local bus (replay buffer + listeners). */
+function deliverLocal(runId: string, event: LogEvent): void {
   const ch = channel(runId);
-  ch.lines.push(line);
-  if (ch.lines.length > REPLAY_LINES) ch.lines.shift();
-  for (const listener of ch.listeners) listener({ type: "log", line });
+  if (event.type === "log") {
+    ch.lines.push(event.line);
+    if (ch.lines.length > REPLAY_LINES) ch.lines.shift();
+    for (const listener of ch.listeners) listener(event);
+  } else {
+    ch.finished = event.status;
+    for (const listener of ch.listeners) listener(event);
+    setTimeout(() => channels.delete(runId), 60_000).unref();
+  }
+}
+
+/** Fire-and-forget publish to Redis — SSE must survive a Redis outage. */
+function publishLogEvent(runId: string, event: LogEvent): void {
+  publisher()
+    .publish(LOG_CHANNEL_PREFIX + runId, JSON.stringify({ origin: NODE_ID, event }))
+    .catch((err) => logger.debug({ err, runId }, "run-log publish failed"));
+}
+
+function appendLog(runId: string, line: string): void {
+  deliverLocal(runId, { type: "log", line });
+  publishLogEvent(runId, { type: "log", line });
 }
 
 function finishLogs(runId: string, status: RunStatus): void {
-  const ch = channel(runId);
-  ch.finished = status;
-  for (const listener of ch.listeners) listener({ type: "status", status });
-  setTimeout(() => channels.delete(runId), 60_000).unref();
+  deliverLocal(runId, { type: "status", status });
+  publishLogEvent(runId, { type: "status", status });
+}
+
+/* Redis-side subscriptions, refcounted per run (one shared connection). */
+
+const redisSubCounts = new Map<string, number>();
+let subscriberWired = false;
+
+function wireSubscriber(): void {
+  if (subscriberWired) return;
+  subscriberWired = true;
+  subscriber().on("message", (channelName: string, raw: string) => {
+    if (!channelName.startsWith(LOG_CHANNEL_PREFIX)) return;
+    const runId = channelName.slice(LOG_CHANNEL_PREFIX.length);
+    try {
+      const msg = JSON.parse(raw) as { origin: string; event: LogEvent };
+      if (msg.origin === NODE_ID) return; // already delivered via the in-memory bus
+      deliverLocal(runId, msg.event);
+    } catch {
+      // Malformed message — ignore.
+    }
+  });
+}
+
+function retainRedisSub(runId: string): void {
+  wireSubscriber();
+  const count = redisSubCounts.get(runId) ?? 0;
+  redisSubCounts.set(runId, count + 1);
+  if (count === 0) {
+    subscriber()
+      .subscribe(LOG_CHANNEL_PREFIX + runId)
+      .catch((err) => logger.debug({ err, runId }, "run-log subscribe failed"));
+  }
+}
+
+function releaseRedisSub(runId: string): void {
+  const count = redisSubCounts.get(runId) ?? 0;
+  if (count <= 1) {
+    redisSubCounts.delete(runId);
+    subscriber()
+      .unsubscribe(LOG_CHANNEL_PREFIX + runId)
+      .catch((err) => logger.debug({ err, runId }, "run-log unsubscribe failed"));
+  } else {
+    redisSubCounts.set(runId, count - 1);
+  }
 }
 
 /**
  * Subscribes to a run's log stream; replays the last 100 lines (and the
- * terminal status, if already finished). Returns an unsubscribe function.
+ * terminal status, if already finished). Listens on BOTH the in-memory bus
+ * and Redis pub/sub. Returns an unsubscribe function.
  */
 export function subscribeRunLogs(
   runId: string,
@@ -66,7 +147,15 @@ export function subscribeRunLogs(
     return () => undefined;
   }
   ch.listeners.add(listener);
-  return () => ch.listeners.delete(listener);
+  retainRedisSub(runId);
+  let released = false;
+  return () => {
+    ch.listeners.delete(listener);
+    if (!released) {
+      released = true;
+      releaseRedisSub(runId);
+    }
+  };
 }
 
 /* ---------- Concurrency: global queue + per-tenant semaphore ---------- */

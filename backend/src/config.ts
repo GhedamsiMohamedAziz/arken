@@ -31,6 +31,9 @@ const EnvSchema = z.object({
   OLLAMA_MODEL: z.string().default("qwen2.5-coder:7b"),
   GLOBAL_MAX_RUNS: int(10),
   TENANT_MAX_RUNS: int(2),
+  // Durable run queue (BullMQ) + run-log pub/sub. docker-compose.dev.yml maps
+  // the platform Redis to host port 6390 — set REDIS_URL accordingly in .env.
+  REDIS_URL: z.string().default("redis://localhost:6379"),
   IDLE_TIMEOUT_MIN: int(30),
   // Stop a workspace's container as soon as it has no more active work
   // (no queued/running runs, no active workflow executions). 1 = default.
@@ -41,6 +44,11 @@ const EnvSchema = z.object({
   RUN_DEFAULT_TIMEOUT_MS: int(600_000),
   RUN_MAX_TIMEOUT_MS: int(1_800_000),
   RUNTIME_IMAGE: z.string().default("opencode-runtime:latest"),
+  // Docker Engine endpoint. Unset (default) = local /var/run/docker.sock.
+  // Set to tcp://localhost:2375 to go through the docker-socket-proxy
+  // (docker compose --profile hardened) instead of the raw root socket.
+  // Also accepts unix:///path/to/docker.sock.
+  DOCKER_HOST: z.string().optional(),
   DOCKER_NETWORK: z.string().default("agents-net"),
   // Per-workspace container resource limits. 2 GiB gives headroom for tool
   // commands (tsc, tests) — bump higher when running heavy local models.

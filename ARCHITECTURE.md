@@ -257,3 +257,59 @@ uses OAuth v2 (bot token, no PKCE); Google uses PKCE + `access_type=offline`.
 - **Secrets never logged**: pino redacts `authorization`/`token`/`secret`/…;
   event payloads run through the same redaction before persistence.
 ```
+
+## H. docker.sock mitigation (least-privilege Docker API)
+
+**Threat**: the backend orchestrates workspace containers via the Docker
+Engine API. Direct access to `/var/run/docker.sock` is root-equivalent on the
+host — a compromised backend could mount host paths, run privileged
+containers, or read secrets from any container.
+
+**Mitigation**: an optional [tecnativa/docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy)
+(HAProxy in front of the socket) that only forwards the API sections the
+backend actually uses and denies everything else:
+
+| Allowed (`=1`) | Why |
+| --- | --- |
+| `CONTAINERS`, `POST` | create / inspect / list / remove workspace containers |
+| `ALLOW_START`, `ALLOW_STOP`, `ALLOW_RESTARTS` | container start/stop lifecycle |
+| `EXEC` | `run-task` execution inside containers |
+| `VOLUMES` | per-workspace volumes |
+| `NETWORKS` | `agents-net` / `agents-internal` |
+| `IMAGES` | image pulls (`alpine/socat`, runtime image) |
+
+Everything else (`BUILD`, `COMMIT`, `SWARM`, `SYSTEM`, `SECRETS`, `PLUGINS`,
+`SERVICES`, `NODES`, …) stays at the proxy's deny-by-default. Notably, the
+proxy blocks nothing the platform relies on: container `HostConfig` hardening
+(read-only rootfs, `CapDrop: ALL`, `no-new-privileges`, memory/pids limits)
+is applied by the backend itself in `backend/src/lib/docker.ts`.
+
+**How it's wired**:
+
+- `docker-compose.dev.yml` declares the proxy under the `hardened` profile —
+  it is **not** started by default; local dev keeps talking to the socket
+  directly and nothing changes.
+- `backend/src/lib/docker.ts` builds the dockerode client from
+  `config.DOCKER_HOST`: unset → local socket (default); `tcp://host:port` →
+  the proxy; `unix:///path` → alternate socket.
+
+```bash
+# Opt-in locally / in staging:
+docker compose -f docker-compose.dev.yml --profile hardened up -d
+echo "DOCKER_HOST=tcp://localhost:2375" >> backend/.env   # then restart backend
+```
+
+**Recommended production deployment**:
+
+1. Run the socket proxy on the Docker host, mounting the socket **read-only**
+   (`/var/run/docker.sock:/var/run/docker.sock:ro`) with the allow-list above.
+2. Never publish port 2375 beyond loopback or a private Docker network. If
+   the backend runs in a container, put backend + proxy on a dedicated
+   internal network and set `DOCKER_HOST=tcp://docker-socket-proxy:2375`
+   instead of mounting the socket into the backend container at all.
+3. Keep the proxy image pinned (e.g. `tecnativa/docker-socket-proxy:0.3`) and
+   `restart: unless-stopped`.
+4. Treat the proxy as defense-in-depth, not a sandbox: `CONTAINERS+POST+EXEC`
+   still allows creating containers with arbitrary bind mounts, so the
+   backend host should additionally be a dedicated, minimal VM. For stronger
+   isolation, consider rootless Docker or a user-namespaced daemon.

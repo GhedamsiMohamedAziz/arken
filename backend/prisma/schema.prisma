@@ -538,3 +538,18 @@ model WebhookEvent {
   type        String
   processedAt DateTime @default(now())
 }
+
+// Model catalog + pricing — the DB source of truth for which LLM models agents
+// may use and what a token costs. Seeded from the built-in defaults at boot
+// (create-only upsert, admin edits win) and managed by platform admins via
+// /api/admin/models. The gateway reads it through a 60s in-memory cache.
+model ModelPricing {
+  id               String   @id @default(cuid())
+  model            String   @unique
+  provider         String
+  inputPerMTokUsd  Decimal  @db.Decimal(12, 6)
+  outputPerMTokUsd Decimal  @db.Decimal(12, 6)
+  enabled          Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}

@@ -4,10 +4,35 @@ import { config } from "../config";
 import { logger } from "../logger";
 
 /**
- * All Docker access goes through dockerode against the local socket.
- * Never shell out to `docker ...` — string-built commands are banned.
+ * All Docker access goes through dockerode. Never shell out to `docker ...`
+ * — string-built commands are banned.
+ *
+ * Endpoint selection (see ARCHITECTURE.md §H — docker.sock mitigation):
+ *   - DOCKER_HOST unset (default): local /var/run/docker.sock, unchanged dev
+ *     behavior.
+ *   - DOCKER_HOST=tcp://host:port: a docker-socket-proxy (least-privilege
+ *     filtered API) — start it with `docker compose --profile hardened up`.
+ *   - DOCKER_HOST=unix:///path: an alternate socket path.
  */
-export const docker = new Docker();
+function buildDockerClient(): Docker {
+  const dockerHost = config.DOCKER_HOST;
+  if (!dockerHost) return new Docker();
+
+  if (dockerHost.startsWith("unix://")) {
+    return new Docker({ socketPath: dockerHost.slice("unix://".length) });
+  }
+
+  const url = new URL(dockerHost);
+  const protocol = url.protocol === "https:" ? "https" : "http"; // tcp:// → http
+  const port = url.port ? Number(url.port) : 2375;
+  logger.info(
+    { host: url.hostname, port, protocol },
+    "docker client using DOCKER_HOST endpoint"
+  );
+  return new Docker({ protocol, host: url.hostname, port });
+}
+
+export const docker = buildDockerClient();
 
 const GiB = 1024 * 1024 * 1024;
 

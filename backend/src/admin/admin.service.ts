@@ -1,6 +1,7 @@
-import { Prisma, TriggerRunStatus, TriggerType } from "@prisma/client";
+import { ModelPricing, Prisma, TriggerRunStatus, TriggerType } from "@prisma/client";
 import { prisma } from "../prisma";
-import { notFound } from "../middleware/error";
+import { HttpError, notFound } from "../middleware/error";
+import { invalidatePricingCache } from "../llm/pricing";
 import { getRunTrace, TraceNode } from "../trace/trace.service";
 
 /**
@@ -189,6 +190,84 @@ export async function listTriggerRuns(filters: AdminListFilters): Promise<{
     runs: page.map((row) => toRow(row, tenants, workspaces)),
     nextCursor: hasMore ? page[page.length - 1].id : null,
   };
+}
+
+/* ---------- Model catalog (ModelPricing) — platform-admin CRUD ---------- */
+
+export interface AdminModelPricingRow {
+  id: string;
+  model: string;
+  provider: string;
+  inputPerMTokUsd: number;
+  outputPerMTokUsd: number;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function toModelRow(row: ModelPricing): AdminModelPricingRow {
+  return {
+    id: row.id,
+    model: row.model,
+    provider: row.provider,
+    inputPerMTokUsd: Number(row.inputPerMTokUsd),
+    outputPerMTokUsd: Number(row.outputPerMTokUsd),
+    enabled: row.enabled,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+export async function listModelPricing(): Promise<AdminModelPricingRow[]> {
+  const rows = await prisma.modelPricing.findMany({ orderBy: { model: "asc" } });
+  return rows.map(toModelRow);
+}
+
+export async function createModelPricing(input: {
+  model: string;
+  provider: string;
+  inputPerMTokUsd: number;
+  outputPerMTokUsd: number;
+  enabled: boolean;
+}): Promise<AdminModelPricingRow> {
+  try {
+    const row = await prisma.modelPricing.create({ data: input });
+    invalidatePricingCache();
+    return toModelRow(row);
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      throw new HttpError(409, "CONFLICT", `Model "${input.model}" already exists.`);
+    }
+    throw err;
+  }
+}
+
+export async function updateModelPricing(
+  id: string,
+  fields: {
+    provider?: string;
+    inputPerMTokUsd?: number;
+    outputPerMTokUsd?: number;
+    enabled?: boolean;
+  }
+): Promise<AdminModelPricingRow> {
+  const existing = await prisma.modelPricing.findUnique({ where: { id } });
+  if (!existing) throw notFound();
+  const row = await prisma.modelPricing.update({
+    where: { id },
+    data: {
+      ...(fields.provider !== undefined ? { provider: fields.provider } : {}),
+      ...(fields.inputPerMTokUsd !== undefined
+        ? { inputPerMTokUsd: fields.inputPerMTokUsd }
+        : {}),
+      ...(fields.outputPerMTokUsd !== undefined
+        ? { outputPerMTokUsd: fields.outputPerMTokUsd }
+        : {}),
+      ...(fields.enabled !== undefined ? { enabled: fields.enabled } : {}),
+    },
+  });
+  invalidatePricingCache();
+  return toModelRow(row);
 }
 
 export interface AdminTriggerRunDetail {

@@ -18,6 +18,14 @@ export interface Entitlements {
   monthlySpendCapUsd: number;
   maxWorkspaces: number;
   maxSeats: number;
+  /** Max agent-loop rounds per run inside the runtime container (B4). */
+  maxRounds: number;
+  /** Per-command timeout (ms) for run_command inside the runtime container (B4). */
+  commandTimeoutMs: number;
+  /** Max delegation depth (delegate_to_agent nesting) per run (B4). */
+  maxDelegationDepth: number;
+  /** Max delegated child runs per parent run (B4). */
+  maxChildRuns: number;
   features: {
     remoteMcp: boolean;
     rbac: boolean;
@@ -49,6 +57,10 @@ export const PLANS: Record<PlanTier, PlanDef> = {
       monthlySpendCapUsd: 5,
       maxWorkspaces: 1,
       maxSeats: 1,
+      maxRounds: 6,
+      commandTimeoutMs: 60_000,
+      maxDelegationDepth: 1,
+      maxChildRuns: 2,
       features: { remoteMcp: false, rbac: false, audit: false, sso: false, vpc: false },
     },
   },
@@ -63,6 +75,12 @@ export const PLANS: Record<PlanTier, PlanDef> = {
       monthlySpendCapUsd: 200,
       maxWorkspaces: 5,
       maxSeats: 25,
+      // Current platform defaults (MAX_ROUNDS=8, COMMAND_TIMEOUT_MS=120s,
+      // MAX_DELEGATION_DEPTH=2, MAX_CHILD_RUNS_PER_RUN=5).
+      maxRounds: 8,
+      commandTimeoutMs: 120_000,
+      maxDelegationDepth: 2,
+      maxChildRuns: 5,
       features: { remoteMcp: true, rbac: false, audit: false, sso: false, vpc: false },
     },
   },
@@ -77,6 +95,10 @@ export const PLANS: Record<PlanTier, PlanDef> = {
       monthlySpendCapUsd: 2_000,
       maxWorkspaces: 25,
       maxSeats: 100,
+      maxRounds: 12,
+      commandTimeoutMs: 180_000,
+      maxDelegationDepth: 3,
+      maxChildRuns: 10,
       features: { remoteMcp: true, rbac: true, audit: true, sso: false, vpc: false },
     },
   },
@@ -91,6 +113,12 @@ export const PLANS: Record<PlanTier, PlanDef> = {
       monthlySpendCapUsd: UNLIMITED,
       maxWorkspaces: UNLIMITED,
       maxSeats: UNLIMITED,
+      // Runtime knobs stay bounded even for Enterprise — they cap a single
+      // run's blast radius, not the account's overall usage.
+      maxRounds: 24,
+      commandTimeoutMs: 300_000,
+      maxDelegationDepth: 4,
+      maxChildRuns: 20,
       features: { remoteMcp: true, rbac: true, audit: true, sso: true, vpc: true },
     },
   },

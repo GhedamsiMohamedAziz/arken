@@ -624,6 +624,53 @@ export const teamApi = {
   },
 }
 
+/* ---------- Platform admin: model catalog (pricing) ---------- */
+
+export type ModelProvider = 'anthropic' | 'openai'
+
+export interface AdminModelPricing {
+  id: string
+  model: string
+  provider: ModelProvider
+  inputPerMTokUsd: number
+  outputPerMTokUsd: number
+  enabled: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export const adminModelsApi = {
+  list(): Promise<{ models: AdminModelPricing[] }> {
+    return request('/api/admin/models')
+  },
+  create(input: {
+    model: string
+    provider: ModelProvider
+    inputPerMTokUsd: number
+    outputPerMTokUsd: number
+    enabled?: boolean
+  }): Promise<{ model: AdminModelPricing }> {
+    return request('/api/admin/models', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+  },
+  update(
+    id: string,
+    input: {
+      provider?: ModelProvider
+      inputPerMTokUsd?: number
+      outputPerMTokUsd?: number
+      enabled?: boolean
+    },
+  ): Promise<{ model: AdminModelPricing }> {
+    return request(`/api/admin/models/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    })
+  },
+}
+
 export type StreamEvent =
   | { type: 'log'; line: string }
   | { type: 'status'; status: RunStatus }
