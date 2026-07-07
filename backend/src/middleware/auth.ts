@@ -57,3 +57,32 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
     });
   }
 }
+
+/* ---------- RBAC ---------- */
+
+const ROLE_RANK: Record<Role, number> = {
+  [Role.MEMBER]: 0,
+  [Role.ADMIN]: 1,
+  [Role.OWNER]: 2,
+};
+
+/**
+ * Role gate — mount AFTER requireAuth. Hierarchy: OWNER > ADMIN > MEMBER.
+ * Responds 403 FORBIDDEN when the authenticated user's role is below `minRole`.
+ */
+export function requireRole(minRole: Role) {
+  return (req: AuthedRequest, res: Response, next: NextFunction): void => {
+    const role = req.auth?.role;
+    const rank = role !== undefined ? ROLE_RANK[role] : undefined;
+    if (rank === undefined || rank < ROLE_RANK[minRole]) {
+      res.status(403).json({
+        error: {
+          code: "FORBIDDEN",
+          message: `This action requires the ${minRole} role${minRole === Role.OWNER ? "" : " or higher"}.`,
+        },
+      });
+      return;
+    }
+    next();
+  };
+}

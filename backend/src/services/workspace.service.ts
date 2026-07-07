@@ -3,6 +3,7 @@ import { Prisma, RunStatus, Workspace, WorkspaceStatus, WorkflowExecutionStatus 
 import { prisma } from "../prisma";
 import { logger } from "../logger";
 import { HttpError, notFound } from "../middleware/error";
+import { assertWorkspaceCreationAllowed } from "../billing/metering";
 import { AGENT_TEMPLATES } from "../agents/templates";
 import { SHIP_FEATURE_TEMPLATE } from "../workflows/templates";
 import {
@@ -75,6 +76,9 @@ export async function createWorkspace(
   userId: string,
   name: string
 ): Promise<PublicWorkspace> {
+  // Plan gate (402 QUOTA_EXCEEDED) — no-op unless BILLING_ENFORCE_QUOTAS is on.
+  await assertWorkspaceCreationAllowed(tenantId);
+
   const id = randomUUID();
 
   let ws: Workspace;

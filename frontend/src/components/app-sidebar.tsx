@@ -43,7 +43,6 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
-import { Button } from '@/components/ui/button'
 import { useAuth } from '@/lib/auth'
 
 const MAIN_NAV = [
@@ -56,7 +55,7 @@ const MAIN_NAV = [
   { label: 'Workflows', href: '/dashboard/workflows', icon: FlowArrowIcon },
   { label: 'Automations', href: '/dashboard/automations', icon: WebhooksLogoIcon },
   { label: 'MCP', href: '/dashboard/mcp', icon: PlugsConnectedIcon },
-  { label: 'Costs', href: '/dashboard/costs', icon: CoinsIcon },
+  { label: 'Billing & Usage', href: '/dashboard/costs', icon: CoinsIcon },
   { label: 'Team', href: '/dashboard/team', icon: UsersIcon },
 ]
 

@@ -1,4 +1,4 @@
-# Acme — Multi-Tenant AI Agent Platform
+# Arken — Multi-Tenant AI Agent Platform
 
 Full-stack TypeScript SaaS where each tenant executes AI agents inside isolated
 Docker containers ("workspaces") with full LLM cost tracking and strict tenant
@@ -22,7 +22,7 @@ Architecture assumptions and plan: see [PLATFORM.md](PLATFORM.md).
 # 1. Postgres
 docker compose -f docker-compose.dev.yml up -d postgres
 
-# 2. Backend deps, DB schema, seed (demo login: demo@acme.dev / demo-password-123)
+# 2. Backend deps, DB schema, seed (demo login: demo@acme.dev / demo-password-123 — "acme" is a legacy infra name)
 cd backend
 npm install
 cp .env.example .env            # then set ANTHROPIC_API_KEY=...

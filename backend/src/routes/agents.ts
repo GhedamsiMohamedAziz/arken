@@ -1,6 +1,7 @@
 import { Router, Response } from "express";
+import { Role } from "@prisma/client";
 import { z } from "zod";
-import { AuthedRequest, requireAuth } from "../middleware/auth";
+import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
 import { validateBody } from "../middleware/error";
 import { deleteAgent, getAgent, toPublicAgent, updateAgent } from "../services/agent.service";
 
@@ -20,6 +21,7 @@ const UpdateSchema = z.object({
 
 agentsRouter.patch(
   "/:id",
+  requireRole(Role.ADMIN),
   validateBody(UpdateSchema),
   async (req: AuthedRequest, res: Response) => {
     const agent = await updateAgent(req.auth!.tenantId, String(req.params.id), req.body);
@@ -27,7 +29,7 @@ agentsRouter.patch(
   }
 );
 
-agentsRouter.delete("/:id", async (req: AuthedRequest, res: Response) => {
+agentsRouter.delete("/:id", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   await deleteAgent(req.auth!.tenantId, String(req.params.id));
   res.json({ message: "Agent deleted." });
 });

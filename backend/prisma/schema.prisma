@@ -133,6 +133,7 @@ model Tenant {
   costLogs     CostLog[]
   subscription Subscription?
   usageRecords UsageRecord[]
+  invitations  Invitation[]
 }
 
 model User {
@@ -150,11 +151,47 @@ model User {
   preferences  Json     @default("{\"emailNotifications\":true,\"productUpdates\":true,\"weeklyDigest\":false}")
   createdAt    DateTime @default(now())
 
-  tenant        Tenant         @relation(fields: [tenantId], references: [id])
-  workspaces    Workspace[]
-  notifications Notification[]
+  tenant          Tenant               @relation(fields: [tenantId], references: [id])
+  workspaces      Workspace[]
+  notifications   Notification[]
+  sentInvitations Invitation[]         @relation("InvitedBy")
+  resetTokens     PasswordResetToken[]
 
   @@index([tenantId])
+}
+
+// Pending invite to join a tenant. The raw token is only ever emailed; the DB
+// stores its sha256 hash. Accepting creates the User and stamps acceptedAt.
+model Invitation {
+  id          String    @id @default(cuid())
+  tenantId    String
+  email       String
+  role        Role      @default(MEMBER)
+  tokenHash   String    @unique
+  invitedById String
+  expiresAt   DateTime
+  acceptedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  tenant    Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  invitedBy User   @relation("InvitedBy", fields: [invitedById], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, email])
+}
+
+// One-time password-reset token (sha256 hash of the emailed token). Tenant-safe
+// via the user relation; expired/used rows are ignored by lookups.
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
 }
 
 model Notification {

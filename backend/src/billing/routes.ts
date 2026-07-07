@@ -1,7 +1,7 @@
 import { Router, Request, Response } from "express";
 import { z } from "zod";
-import { PlanTier } from "@prisma/client";
-import { AuthedRequest, requireAuth } from "../middleware/auth";
+import { PlanTier, Role } from "@prisma/client";
+import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
 import { HttpError, validateBody } from "../middleware/error";
 import { prisma } from "../prisma";
 import {
@@ -30,6 +30,7 @@ const CheckoutSchema = z.object({ plan: z.enum(["PRO", "TEAM"]) });
 
 billingRouter.post(
   "/checkout",
+  requireRole(Role.OWNER),
   validateBody(CheckoutSchema),
   async (req: AuthedRequest, res: Response) => {
     const { plan } = req.body as z.infer<typeof CheckoutSchema>;
@@ -43,13 +44,13 @@ billingRouter.post(
   }
 );
 
-billingRouter.post("/portal", async (req: AuthedRequest, res: Response) => {
+billingRouter.post("/portal", requireRole(Role.OWNER), async (req: AuthedRequest, res: Response) => {
   res.json({ url: await createPortalSession(req.auth!.tenantId) });
 });
 
 // Pull the current subscription state straight from Stripe and sync the DB — a
 // webhook-miss catch-up (handy in local dev where Stripe can't reach localhost).
-billingRouter.post("/resync", async (req: AuthedRequest, res: Response) => {
+billingRouter.post("/resync", requireRole(Role.OWNER), async (req: AuthedRequest, res: Response) => {
   res.json({ synced: await resyncSubscription(req.auth!.tenantId) });
 });
 

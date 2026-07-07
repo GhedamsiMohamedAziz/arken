@@ -567,6 +567,63 @@ export function streamRunEvents(
   }
 }
 
+/* ---------- Team: members + invitations ---------- */
+
+export type TeamRole = 'OWNER' | 'ADMIN' | 'MEMBER'
+
+export interface TeamMember {
+  id: string
+  name: string
+  email: string
+  role: TeamRole
+  avatarUrl: string
+  createdAt: string
+}
+
+export interface TeamInvitation {
+  id: string
+  email: string
+  role: TeamRole
+  invitedByName: string | null
+  expiresAt: string
+  createdAt: string
+}
+
+export const teamApi = {
+  list(): Promise<{ members: TeamMember[]; invitations: TeamInvitation[] }> {
+    return request('/api/team')
+  },
+  invite(input: { email: string; role: TeamRole }): Promise<{ invitation: TeamInvitation }> {
+    return request('/api/team/invitations', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+  },
+  revoke(invitationId: string): Promise<{ message: string }> {
+    return request(`/api/team/invitations/${invitationId}`, { method: 'DELETE' })
+  },
+  updateRole(memberId: string, role: TeamRole): Promise<{ member: TeamMember }> {
+    return request(`/api/team/members/${memberId}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    })
+  },
+  removeMember(memberId: string): Promise<{ message: string }> {
+    return request(`/api/team/members/${memberId}`, { method: 'DELETE' })
+  },
+  /** Public — redeems an invite token into a new account + session. */
+  accept(input: {
+    token: string
+    name: string
+    password: string
+  }): Promise<{ token: string; user: { id: string; name: string; email: string } }> {
+    return request('/api/team/invitations/accept', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+  },
+}
+
 export type StreamEvent =
   | { type: 'log'; line: string }
   | { type: 'status'; status: RunStatus }

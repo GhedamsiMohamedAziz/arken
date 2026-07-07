@@ -3,7 +3,6 @@ import { mkdirSync } from "fs";
 import multer from "multer";
 import { z } from "zod";
 import { config } from "../config";
-import { logger } from "../logger";
 import { AuthedRequest, requireAuth, signToken } from "../middleware/auth";
 import { validateBody } from "../middleware/error";
 import {
@@ -51,10 +50,9 @@ authRouter.post("/forgot-password", validateBody(ForgotSchema), async (req, res)
   // Always respond success so the endpoint doesn't leak which emails exist.
   const user = await findUserByEmail(req.body.email);
   if (user) {
-    const token = createResetToken(user.email);
-    logger.info(
-      `[dev] Password reset link: http://localhost:3000/reset-password?token=${token}`
-    );
+    // Persists a one-time token (1 h) and emails the reset link (the DEV
+    // transport logs the link when no email provider is configured).
+    await createResetToken(user.email);
   }
   res.json({ message: "If an account exists for that email, a reset link has been sent." });
 });

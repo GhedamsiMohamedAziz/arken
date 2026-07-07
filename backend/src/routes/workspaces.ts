@@ -1,7 +1,7 @@
 import { Router, Response } from "express";
-import { AgentType } from "@prisma/client";
+import { AgentType, Role } from "@prisma/client";
 import { z } from "zod";
-import { AuthedRequest, requireAuth } from "../middleware/auth";
+import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
 import { validateBody } from "../middleware/error";
 import {
   createWorkspace,
@@ -29,6 +29,7 @@ const CreateWorkspaceSchema = z.object({
 
 workspacesRouter.post(
   "/",
+  requireRole(Role.ADMIN),
   validateBody(CreateWorkspaceSchema),
   async (req: AuthedRequest, res: Response) => {
     const ws = await createWorkspace(req.auth!.tenantId, req.auth!.userId, req.body.name);
@@ -44,15 +45,15 @@ workspacesRouter.get("/:id", async (req: AuthedRequest, res: Response) => {
   res.json({ workspace: await getWorkspaceDetail(req.auth!.tenantId, String(req.params.id)) });
 });
 
-workspacesRouter.post("/:id/start", async (req: AuthedRequest, res: Response) => {
+workspacesRouter.post("/:id/start", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   res.json({ workspace: await startWorkspace(req.auth!.tenantId, String(req.params.id)) });
 });
 
-workspacesRouter.post("/:id/stop", async (req: AuthedRequest, res: Response) => {
+workspacesRouter.post("/:id/stop", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   res.json({ workspace: await stopWorkspace(req.auth!.tenantId, String(req.params.id)) });
 });
 
-workspacesRouter.delete("/:id", async (req: AuthedRequest, res: Response) => {
+workspacesRouter.delete("/:id", requireRole(Role.OWNER), async (req: AuthedRequest, res: Response) => {
   const purge = req.query.purge === "true";
   await deleteWorkspace(req.auth!.tenantId, String(req.params.id), purge);
   res.json({ message: "Workspace deleted." });
@@ -73,6 +74,7 @@ const CreateAgentSchema = z.object({
 
 workspacesRouter.post(
   "/:id/agents",
+  requireRole(Role.ADMIN),
   validateBody(CreateAgentSchema),
   async (req: AuthedRequest, res: Response) => {
     const agent = await createAgent(req.auth!.tenantId, String(req.params.id), req.body);

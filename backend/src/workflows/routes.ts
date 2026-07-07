@@ -1,7 +1,7 @@
 import { Router, Response } from "express";
-import { AgentType } from "@prisma/client";
+import { AgentType, Role } from "@prisma/client";
 import { z } from "zod";
-import { AuthedRequest, requireAuth } from "../middleware/auth";
+import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
 import { validateBody, validateQuery } from "../middleware/error";
 import { config } from "../config";
 import {
@@ -40,6 +40,7 @@ const CreateWorkflowSchema = z.object({
 
 workspaceWorkflowsRouter.post(
   "/:id/workflows",
+  requireRole(Role.ADMIN),
   validateBody(CreateWorkflowSchema),
   async (req: AuthedRequest, res: Response) => {
     const workflow = await createWorkflow(req.auth!.tenantId, String(req.params.id), req.body);
@@ -64,7 +65,7 @@ workflowsRouter.get("/:id", async (req: AuthedRequest, res: Response) => {
   res.json({ workflow: toPublicWorkflow(wf) });
 });
 
-workflowsRouter.delete("/:id", async (req: AuthedRequest, res: Response) => {
+workflowsRouter.delete("/:id", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   await deleteWorkflow(req.auth!.tenantId, String(req.params.id));
   res.json({ message: "Workflow deleted." });
 });

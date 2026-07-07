@@ -1,4 +1,4 @@
-import { randomUUID } from "crypto";
+import { createHash, randomBytes, randomUUID } from "crypto";
 import { unlinkSync } from "fs";
 import { basename, join } from "path";
 import bcrypt from "bcryptjs";
@@ -8,6 +8,7 @@ import { config } from "../config";
 import { logger } from "../logger";
 import { HttpError } from "../middleware/error";
 import { removeContainer, removeVolume } from "../lib/docker";
+import { sendEmail } from "./email.service";
 
 export interface Preferences {
   emailNotifications: boolean;
@@ -189,31 +190,67 @@ export async function changePassword(
   });
 }
 
-/* ---------- Password reset (ephemeral, in-memory) ---------- */
+/* ---------- Password reset (DB-persisted, one-time, 1 h expiry) ---------- */
 
-const resetTokens = new Map<string, { email: string; expiresAt: number }>();
+const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
 
-export function createResetToken(email: string): string {
-  const token = randomUUID();
-  resetTokens.set(token, {
-    email: email.trim().toLowerCase(),
-    expiresAt: Date.now() + 15 * 60 * 1000,
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/**
+ * Creates a one-time reset token for the user (only the sha256 hash is stored)
+ * and emails the reset link. Email failures are logged, never thrown — the
+ * endpoint must not leak whether an account exists.
+ */
+export async function createResetToken(email: string): Promise<string> {
+  const user = await prisma.user.findUnique({
+    where: { email: email.trim().toLowerCase() },
+  });
+  if (!user) {
+    // Caller already guards, but never mint a token for an unknown email.
+    throw new HttpError(404, "NOT_FOUND", "No account for that email.");
+  }
+
+  const token = randomBytes(32).toString("hex");
+  await prisma.passwordResetToken.create({
+    data: {
+      userId: user.id,
+      tokenHash: sha256(token),
+      expiresAt: new Date(Date.now() + RESET_TOKEN_TTL_MS),
+    },
+  });
+
+  const link = `${config.PUBLIC_BASE_URL.replace(/\/$/, "")}/reset-password?token=${token}`;
+  await sendEmail({
+    to: user.email,
+    subject: "Reset your Arken password",
+    html: `<p>Hi ${user.name.split(" ")[0]},</p>
+<p>We received a request to reset your Arken password. This link expires in 1 hour and can be used once:</p>
+<p><a href="${link}">${link}</a></p>
+<p>If you didn't request this, you can safely ignore this email.</p>`,
   });
   return token;
 }
 
 export async function resetPassword(token: string, password: string): Promise<void> {
-  const entry = resetTokens.get(token);
-  resetTokens.delete(token);
-  const user =
-    entry && entry.expiresAt > Date.now()
-      ? await prisma.user.findUnique({ where: { email: entry.email } })
-      : null;
-  if (!user) {
+  const entry = await prisma.passwordResetToken.findUnique({
+    where: { tokenHash: sha256(token) },
+  });
+  if (!entry || entry.usedAt !== null || entry.expiresAt <= new Date()) {
+    throw new HttpError(400, "INVALID_RESET_TOKEN", "This reset link is invalid or has expired.");
+  }
+  // Mark used atomically (one-time use even under concurrent submits), then
+  // update the password.
+  const claimed = await prisma.passwordResetToken.updateMany({
+    where: { id: entry.id, usedAt: null },
+    data: { usedAt: new Date() },
+  });
+  if (claimed.count === 0) {
     throw new HttpError(400, "INVALID_RESET_TOKEN", "This reset link is invalid or has expired.");
   }
   await prisma.user.update({
-    where: { id: user.id },
+    where: { id: entry.userId },
     data: { passwordHash: await bcrypt.hash(password, 10) },
   });
 }

@@ -15,7 +15,7 @@ import { emit } from "../events/event.service";
 import { RunEventType, MeterKind } from "@prisma/client";
 import { mountMcpProxy } from "../mcp/proxy";
 import { mountOrchestratorDispatch } from "../triggerdev/internal";
-import { recordUsage } from "../billing/metering";
+import { assertSpendCapNotExceeded, recordUsage } from "../billing/metering";
 
 const MessagesSchema = z.object({
   system: z.string().default(""),
@@ -105,6 +105,9 @@ export function createGatewayApp(): Express {
     async (req: GatewayRequest, res: Response) => {
       const ctx = req.runCtx as RunTokenContext;
       checkRateLimit(ctx.runId);
+      // Spend cap gate (402 SPEND_CAP_EXCEEDED) BEFORE the provider is called —
+      // no-op unless BILLING_ENFORCE_QUOTAS is on.
+      await assertSpendCapNotExceeded(ctx.tenantId);
 
       const body = req.body as z.infer<typeof MessagesSchema>;
       const provider = selectProvider(body.model);

@@ -1,9 +1,9 @@
 import { Router, Request, Response } from "express";
 import { randomBytes } from "crypto";
-import { Prisma, TriggerType } from "@prisma/client";
+import { Prisma, Role, TriggerType } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../prisma";
-import { AuthedRequest, requireAuth } from "../middleware/auth";
+import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
 import { HttpError, notFound, validateBody } from "../middleware/error";
 import { getWorkspace } from "../services/workspace.service";
 import { getAgent } from "../services/agent.service";
@@ -31,6 +31,7 @@ const CreateHookSchema = z
 
 workspaceTriggersRouter.post(
   "/:id/hooks",
+  requireRole(Role.ADMIN),
   validateBody(CreateHookSchema),
   async (req: AuthedRequest, res: Response) => {
     const tenantId = req.auth!.tenantId;
@@ -103,6 +104,7 @@ async function assertTarget(
 
 workspaceTriggersRouter.post(
   "/:id/schedules",
+  requireRole(Role.ADMIN),
   validateBody(CreateScheduleSchema),
   async (req: AuthedRequest, res: Response) => {
     const tenantId = req.auth!.tenantId;
@@ -187,7 +189,7 @@ workspaceTriggersRouter.get(
 export const triggerResourcesRouter = Router();
 triggerResourcesRouter.use(requireAuth);
 
-triggerResourcesRouter.delete("/hooks/:id", async (req: AuthedRequest, res: Response) => {
+triggerResourcesRouter.delete("/hooks/:id", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   const hook = await prisma.triggerHook.findFirst({
     where: { id: String(req.params.id), tenantId: req.auth!.tenantId },
   });
@@ -200,6 +202,7 @@ const EnabledSchema = z.object({ enabled: z.boolean() });
 
 triggerResourcesRouter.patch(
   "/hooks/:id",
+  requireRole(Role.ADMIN),
   validateBody(EnabledSchema),
   async (req: AuthedRequest, res: Response) => {
     const hook = await prisma.triggerHook.findFirst({
@@ -216,6 +219,7 @@ triggerResourcesRouter.patch(
 
 triggerResourcesRouter.patch(
   "/schedules/:id",
+  requireRole(Role.ADMIN),
   validateBody(EnabledSchema),
   async (req: AuthedRequest, res: Response) => {
     const schedule = await prisma.triggerSchedule.findFirst({
@@ -231,7 +235,7 @@ triggerResourcesRouter.patch(
   }
 );
 
-triggerResourcesRouter.delete("/schedules/:id", async (req: AuthedRequest, res: Response) => {
+triggerResourcesRouter.delete("/schedules/:id", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   const schedule = await prisma.triggerSchedule.findFirst({
     where: { id: String(req.params.id), tenantId: req.auth!.tenantId },
   });

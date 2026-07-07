@@ -1,7 +1,7 @@
 import { Router, Response, Request } from "express";
-import { MCPServerType } from "@prisma/client";
+import { MCPServerType, Role } from "@prisma/client";
 import { z } from "zod";
-import { AuthedRequest, requireAuth } from "../middleware/auth";
+import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
 import { validateBody } from "../middleware/error";
 import {
   createServer,
@@ -32,6 +32,7 @@ const CreateServerSchema = z.object({
 
 workspaceMcpRouter.post(
   "/:id/mcp-servers",
+  requireRole(Role.ADMIN),
   validateBody(CreateServerSchema),
   async (req: AuthedRequest, res: Response) => {
     const body = req.body as z.infer<typeof CreateServerSchema>;
@@ -64,6 +65,7 @@ const RenameSchema = z.object({
 
 mcpServersRouter.patch(
   "/:id",
+  requireRole(Role.ADMIN),
   validateBody(RenameSchema),
   async (req: AuthedRequest, res: Response) => {
     const server = await renameServer(req.auth!.tenantId, String(req.params.id), req.body.name);
@@ -71,19 +73,19 @@ mcpServersRouter.patch(
   }
 );
 
-mcpServersRouter.post("/:id/connect", async (req: AuthedRequest, res: Response) => {
+mcpServersRouter.post("/:id/connect", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   res.json(await startConnect(req.auth!.tenantId, String(req.params.id)));
 });
 
-mcpServersRouter.post("/:id/enable", async (req: AuthedRequest, res: Response) => {
+mcpServersRouter.post("/:id/enable", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   res.json({ server: await setServerEnabled(req.auth!.tenantId, String(req.params.id), true) });
 });
 
-mcpServersRouter.post("/:id/disable", async (req: AuthedRequest, res: Response) => {
+mcpServersRouter.post("/:id/disable", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   res.json({ server: await setServerEnabled(req.auth!.tenantId, String(req.params.id), false) });
 });
 
-mcpServersRouter.delete("/:id", async (req: AuthedRequest, res: Response) => {
+mcpServersRouter.delete("/:id", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   await deleteServer(req.auth!.tenantId, String(req.params.id));
   res.json({ message: "MCP server deleted." });
 });

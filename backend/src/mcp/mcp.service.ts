@@ -11,6 +11,7 @@ import { prisma } from "../prisma";
 import { config } from "../config";
 import { logger } from "../logger";
 import { HttpError, notFound } from "../middleware/error";
+import { assertRemoteMcpAllowed } from "../billing/metering";
 import { getWorkspace } from "../services/workspace.service";
 import { notifyUser, notifyWorkspaceOwner } from "../services/notification.service";
 import { decryptSecret, encryptSecret } from "./crypto";
@@ -164,6 +165,11 @@ export async function createServer(
   input: { name: string; type: MCPServerType; config: unknown }
 ): Promise<PublicMCPServer> {
   await getWorkspace(tenantId, workspaceId);
+  // Everything except FILESYSTEM is a remote server → plan feature gate
+  // (402 FEATURE_NOT_IN_PLAN). No-op unless BILLING_ENFORCE_QUOTAS is on.
+  if (input.type !== MCPServerType.FILESYSTEM) {
+    await assertRemoteMcpAllowed(tenantId);
+  }
   const validConfig = validateServerConfig(input.type, input.config);
 
   try {
@@ -267,6 +273,7 @@ export async function startConnect(
   if (!REMOTE_TYPES.has(server.type)) {
     throw new HttpError(422, "VALIDATION_ERROR", `${server.type} servers do not use OAuth.`);
   }
+  await assertRemoteMcpAllowed(tenantId);
 
   const provider = providerFor(server.type);
   const state = b64url(randomBytes(24));

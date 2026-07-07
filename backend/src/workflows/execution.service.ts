@@ -10,6 +10,7 @@ import { prisma } from "../prisma";
 import { config } from "../config";
 import { logger } from "../logger";
 import { HttpError, notFound } from "../middleware/error";
+import { assertRunAllowed } from "../billing/metering";
 import { enqueueWork, executeRunNow, requestCancel } from "../queue/runner";
 import { completeTriggerFromExecution } from "../triggerdev/ingest.service";
 import { renderTemplate } from "./template";
@@ -91,6 +92,10 @@ export async function createExecution(
   if (workflow.steps.length === 0) {
     throw new HttpError(422, "VALIDATION_ERROR", "Workflow has no steps.");
   }
+
+  // Quota gate (Phase 2): every step creates a Run — check BEFORE the
+  // execution is admitted. No-op unless BILLING_ENFORCE_QUOTAS is on.
+  await assertRunAllowed(tenantId);
 
   if (input.idempotencyKey) {
     const existing = await prisma.workflowExecution.findFirst({

@@ -48,7 +48,7 @@ export default function HelpPage() {
             </div>
             <h2 className="font-semibold">Contact</h2>
             <p className="text-muted-foreground text-sm">
-              Écrivez à l&apos;administrateur de la plateforme.
+              Reach out to the platform administrator.
             </p>
             <Button variant="outline" size="sm" className="mt-2" asChild>
               <a href="mailto:aziz@heal.dev">
@@ -66,14 +66,9 @@ export default function HelpPage() {
             </div>
             <h2 className="font-semibold">Documentation</h2>
             <p className="text-muted-foreground text-sm">
-              README et architecture (PLATFORM.md) dans le dépôt du projet.
+              The README and the architecture guide (PLATFORM.md) live in the
+              project repository, next to the backend and frontend code.
             </p>
-            <Button variant="outline" size="sm" className="mt-2" asChild>
-              <a href="http://localhost:8030" target="_blank" rel="noreferrer">
-                <BookOpenIcon />
-                Dashboard Trigger.dev
-              </a>
-            </Button>
           </CardContent>
         </Card>
       </div>

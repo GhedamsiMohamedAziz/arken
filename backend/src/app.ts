@@ -4,6 +4,7 @@ import helmet from "helmet";
 import { config } from "./config";
 import { errorHandler } from "./middleware/error";
 import { authRouter } from "./routes/auth";
+import { teamRouter } from "./routes/team";
 import { notificationsRouter } from "./routes/notifications";
 import { workspacesRouter } from "./routes/workspaces";
 import { runsRouter } from "./routes/runs";
@@ -71,6 +72,7 @@ export function createApp(): Express {
     express.static(config.UPLOADS_DIR, { maxAge: "365d", immutable: true })
   );
   app.use("/api/auth", authRouter);
+  app.use("/api/team", teamRouter);
   app.use("/api/notifications", notificationsRouter);
   app.use("/api/workspaces", workspacesRouter);
   app.use("/api/workspaces", workspaceWorkflowsRouter);

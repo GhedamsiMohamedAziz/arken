@@ -1,4 +1,4 @@
-import { MeterKind, Prisma } from "@prisma/client";
+import { MeterKind, Prisma, WorkspaceStatus } from "@prisma/client";
 import { prisma } from "../prisma";
 import { config } from "../config";
 import { logger } from "../logger";
@@ -11,8 +11,8 @@ import { entitlementsFor, isUnlimited } from "./plans";
  * METERING is always on and purely additive — it writes to the append-only
  * `UsageRecord` ledger at the choke points (gateway, runner, run creation) and
  * never changes behaviour. ENFORCEMENT (quota gates + plan-based concurrency)
- * is gated behind `BILLING_ENFORCE_QUOTAS` (default false) so turning on billing
- * caps is a deliberate switch, not a surprise that blocks dev runs.
+ * is gated behind `BILLING_ENFORCE_QUOTAS` (default true; set it to false in
+ * backend/.env to keep a dev environment non-blocking).
  */
 
 function startOfMonthUTC(now = new Date()): Date {
@@ -114,5 +114,80 @@ export async function assertRunAllowed(tenantId: string): Promise<void> {
         `Monthly spend cap reached ($${cap}). Raise the cap or upgrade to continue.`
       );
     }
+  }
+}
+
+/**
+ * Workspace-count gate. No-op unless `BILLING_ENFORCE_QUOTAS` is on. Throws a
+ * 402 when creating one more workspace would exceed the plan's `maxWorkspaces`.
+ */
+export async function assertWorkspaceCreationAllowed(tenantId: string): Promise<void> {
+  if (!config.BILLING_ENFORCE_QUOTAS) return;
+
+  const sub = await prisma.subscription.findUnique({
+    where: { tenantId },
+    select: { plan: true },
+  });
+  const ent = entitlementsFor(sub?.plan ?? "FREE");
+  if (isUnlimited(ent.maxWorkspaces)) return;
+
+  const count = await prisma.workspace.count({
+    where: { tenantId, status: { not: WorkspaceStatus.DELETED } },
+  });
+  if (count >= ent.maxWorkspaces) {
+    throw new HttpError(
+      402,
+      "QUOTA_EXCEEDED",
+      `Workspace limit reached (${ent.maxWorkspaces}). Upgrade your plan to create more workspaces.`
+    );
+  }
+}
+
+/**
+ * Remote-MCP feature gate. No-op unless `BILLING_ENFORCE_QUOTAS` is on. Throws
+ * a 402 when the tenant's plan does not include the `remoteMcp` entitlement.
+ */
+export async function assertRemoteMcpAllowed(tenantId: string): Promise<void> {
+  if (!config.BILLING_ENFORCE_QUOTAS) return;
+
+  const sub = await prisma.subscription.findUnique({
+    where: { tenantId },
+    select: { plan: true },
+  });
+  const ent = entitlementsFor(sub?.plan ?? "FREE");
+  if (!ent.features.remoteMcp) {
+    throw new HttpError(
+      402,
+      "FEATURE_NOT_IN_PLAN",
+      "Remote MCP servers are not included in your plan. Upgrade to Pro or higher."
+    );
+  }
+}
+
+/**
+ * Gateway spend-cap gate — checked before EVERY provider call so a run in
+ * flight cannot blow past the cap. One aggregate query on the month's CostLog
+ * (the same source of truth as the billing page); no cache. No-op unless
+ * `BILLING_ENFORCE_QUOTAS` is on.
+ */
+export async function assertSpendCapNotExceeded(tenantId: string): Promise<void> {
+  if (!config.BILLING_ENFORCE_QUOTAS) return;
+
+  const sub = await prisma.subscription.findUnique({ where: { tenantId } });
+  const ent = entitlementsFor(sub?.plan ?? "FREE");
+  const cap = sub?.spendCapUsd != null ? Number(sub.spendCapUsd) : ent.monthlySpendCapUsd;
+  if (isUnlimited(cap)) return;
+
+  const periodStart = sub?.currentPeriodStart ?? startOfMonthUTC();
+  const agg = await prisma.costLog.aggregate({
+    where: { tenantId, createdAt: { gte: periodStart } },
+    _sum: { costUsd: true },
+  });
+  if (Number(agg._sum.costUsd ?? 0) >= cap) {
+    throw new HttpError(
+      402,
+      "SPEND_CAP_EXCEEDED",
+      `Monthly spend cap reached ($${cap}). Raise the cap or upgrade to continue.`
+    );
   }
 }

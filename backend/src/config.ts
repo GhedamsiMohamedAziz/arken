@@ -88,13 +88,18 @@ const EnvSchema = z.object({
   STRIPE_PRICE_PRO: z.string().optional(),
   STRIPE_PRICE_TEAM: z.string().optional(),
   BILLING_TRIAL_DAYS: int(14),
-  // Enforce plan quotas (run cap, spend cap, plan-based concurrency). Metering
-  // is always on; this switches on the 402 gates. Default off so it never
-  // surprises a dev environment. Set to 1 in production.
+  // Enforce plan quotas (run cap, spend cap, workspace cap, remote-MCP feature
+  // gate, plan-based concurrency). Metering is always on; this switches on the
+  // 402 gates. Default ON (production behavior) — set BILLING_ENFORCE_QUOTAS=false
+  // (or 0) in backend/.env to keep a dev environment non-blocking.
   BILLING_ENFORCE_QUOTAS: z
     .string()
     .optional()
-    .transform((v) => v === "1" || v === "true"),
+    .transform((v) => (v === undefined ? true : v === "1" || v === "true")),
+  // --- Transactional email (Resend). Absent → DEV transport: emails are
+  // logged (with their links) instead of sent, and nothing breaks. ---
+  RESEND_API_KEY: z.string().optional(),
+  EMAIL_FROM: z.string().default("Arken <onboarding@resend.dev>"),
   // URL containers use to reach the gateway (host.docker.internal = the host)
   LLM_GATEWAY_URL: z.string().default("http://host.docker.internal:4001"),
   CORS_ORIGINS: z.string().default("http://localhost:3000"),

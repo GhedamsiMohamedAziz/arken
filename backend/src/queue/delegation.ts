@@ -4,6 +4,7 @@ import { prisma } from "../prisma";
 import { config } from "../config";
 import { logger } from "../logger";
 import { HttpError } from "../middleware/error";
+import { assertRunAllowed } from "../billing/metering";
 import { emit } from "../events/event.service";
 import { ensureAgentForType } from "../workflows/workflow.service";
 import { RunTokenContext } from "../llm/tokens";
@@ -57,6 +58,10 @@ export async function executeDelegation(
 
   const budget = remainingBudgetMs(parent.id);
   const childTimeout = Math.max(10_000, (budget ?? 60_000) - 5_000);
+
+  // Quota gate (Phase 2): a delegated child is a Run too — check BEFORE it is
+  // created. No-op unless BILLING_ENFORCE_QUOTAS is on.
+  await assertRunAllowed(ctx.tenantId);
 
   const agent = await ensureAgentForType(ctx.tenantId, ctx.workspaceId, agentType);
   const child = await prisma.run.create({
