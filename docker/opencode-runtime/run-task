@@ -27,7 +27,7 @@ const path = require("path");
 
 const WORKSPACE = "/workspace";
 // Fallbacks when the host does not send plan-based limits (B4) in the task.
-const DEFAULT_MAX_ROUNDS = 8;
+const DEFAULT_MAX_ROUNDS = 100;
 const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
 
 /** Plan-based runtime limits from the task payload, sanitized with defaults. */

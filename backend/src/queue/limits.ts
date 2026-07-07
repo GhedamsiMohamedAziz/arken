@@ -21,7 +21,7 @@ export interface RuntimeLimits {
 
 /** Historical hardcoded values (pre-B4) — used when enforcement is off. */
 const DEFAULT_LIMITS: RuntimeLimits = {
-  maxRounds: 8,
+  maxRounds: 100,
   commandTimeoutMs: 120_000,
   maxDelegationDepth: config.MAX_DELEGATION_DEPTH,
   maxChildRuns: config.MAX_CHILD_RUNS_PER_RUN,

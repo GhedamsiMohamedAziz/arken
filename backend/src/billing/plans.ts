@@ -57,7 +57,7 @@ export const PLANS: Record<PlanTier, PlanDef> = {
       monthlySpendCapUsd: 5,
       maxWorkspaces: 1,
       maxSeats: 1,
-      maxRounds: 6,
+      maxRounds: 100,
       commandTimeoutMs: 60_000,
       maxDelegationDepth: 1,
       maxChildRuns: 2,
@@ -77,7 +77,7 @@ export const PLANS: Record<PlanTier, PlanDef> = {
       maxSeats: 25,
       // Current platform defaults (MAX_ROUNDS=8, COMMAND_TIMEOUT_MS=120s,
       // MAX_DELEGATION_DEPTH=2, MAX_CHILD_RUNS_PER_RUN=5).
-      maxRounds: 8,
+      maxRounds: 100,
       commandTimeoutMs: 120_000,
       maxDelegationDepth: 2,
       maxChildRuns: 5,
@@ -95,7 +95,7 @@ export const PLANS: Record<PlanTier, PlanDef> = {
       monthlySpendCapUsd: 2_000,
       maxWorkspaces: 25,
       maxSeats: 100,
-      maxRounds: 12,
+      maxRounds: 100,
       commandTimeoutMs: 180_000,
       maxDelegationDepth: 3,
       maxChildRuns: 10,
@@ -115,7 +115,7 @@ export const PLANS: Record<PlanTier, PlanDef> = {
       maxSeats: UNLIMITED,
       // Runtime knobs stay bounded even for Enterprise — they cap a single
       // run's blast radius, not the account's overall usage.
-      maxRounds: 24,
+      maxRounds: 100,
       commandTimeoutMs: 300_000,
       maxDelegationDepth: 4,
       maxChildRuns: 20,
