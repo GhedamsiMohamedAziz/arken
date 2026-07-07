@@ -1486,16 +1486,22 @@ function ConnectorDetail({
 
   // Open the engine already logged in: pop a blank tab synchronously (so the
   // browser doesn't block it), then point it at the authenticated deep-link
-  // from the backend. Falls back to the raw engine URL if that fetch fails.
+  // from the backend. NB: window.open with 'noopener' returns null (you lose
+  // the handle), so we open without it and sever `opener` after navigating.
   function openEngine() {
-    const tab = window.open('', '_blank', 'noopener,noreferrer')
+    const tab = window.open('about:blank', '_blank')
     connectorsApi
       .connectUrl(workspaceId)
       .then(({ url }) => {
-        if (tab) tab.location.href = url
+        if (tab) {
+          tab.opener = null
+          tab.location.href = url
+        } else {
+          window.location.href = url
+        }
       })
       .catch(() => {
-        if (tab && baseUrl) tab.location.href = baseUrl
+        if (tab) tab.location.href = baseUrl ?? 'about:blank'
       })
   }
   return (
