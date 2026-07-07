@@ -3,7 +3,7 @@ import { ApInstanceStatus } from "@prisma/client";
 import { prisma } from "../../prisma";
 import { logger } from "../../logger";
 import { encryptSecret, decryptSecret } from "../../mcp/crypto";
-import { ensureActivepiecesServer } from "./service";
+import { ensureActivepiecesServer, ACTIVEPIECES_SERVER_NAME } from "./service";
 import { ensureTenantInstance, apBaseUrl } from "./instance";
 import {
   ApEmailTakenError,
@@ -116,6 +116,24 @@ export async function provisionTenantActivepieces(
       projectId,
       discover: true,
     });
+
+    // Persist the owner session (USER JWT + project) on the MCP server's config
+    // JSON so the UI can hand it to AP's /authenticate?response= page and open
+    // the tenant's engine already logged in (instead of AP's sign-in wall).
+    const server = await prisma.mCPServer.findFirst({
+      where: { tenantId, workspaceId, name: ACTIVEPIECES_SERVER_NAME },
+    });
+    if (server) {
+      await prisma.mCPServer.update({
+        where: { id: server.id },
+        data: {
+          config: {
+            ...((server.config as Record<string, unknown>) ?? {}),
+            apSessionEnc: encryptSecret(JSON.stringify({ token: auth.token, projectId })),
+          },
+        },
+      });
+    }
 
     logger.info(
       { tenantId, workspaceId, projectId, toolsCount: tools.length },

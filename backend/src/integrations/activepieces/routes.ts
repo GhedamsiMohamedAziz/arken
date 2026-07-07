@@ -7,6 +7,7 @@ import { config } from "../../config";
 import { prisma } from "../../prisma";
 import { logger } from "../../logger";
 import { getWorkspace } from "../../services/workspace.service";
+import { decryptSecret } from "../../mcp/crypto";
 import { discoveredToolsOf } from "../../mcp/mcp.service";
 import { ensureActivepiecesServer, ACTIVEPIECES_SERVER_NAME } from "./service";
 import { provisionTenantActivepieces } from "./bootstrap";
@@ -144,5 +145,47 @@ workspaceIntegrationsRouter.get(
       connectedCount: connectedApps.length,
       ...(baseUrl ? { baseUrl } : {}),
     });
+  }
+);
+
+/**
+ * GET /api/workspaces/:id/connectors/connect-url  (any authenticated member)
+ *
+ * Returns a one-tab deep-link into the tenant's dedicated engine that lands the
+ * user already logged in, so "Connect" doesn't dead-end on AP's /sign-in page.
+ * We hand the stored owner session to AP's own /authenticate?response= page
+ * (which persists it in the browser). The session is decrypted server-side and
+ * only leaves as part of this URL to the tenant's own instance.
+ */
+workspaceIntegrationsRouter.get(
+  "/:id/connectors/connect-url",
+  async (req: AuthedRequest, res: Response) => {
+    const tenantId = req.auth!.tenantId;
+    const workspaceId = String(req.params.id);
+    await getWorkspace(tenantId, workspaceId);
+
+    const row = await prisma.tenantActivepieces.findUnique({ where: { tenantId } });
+    if (!row) {
+      throw new HttpError(404, "NOT_FOUND", "No Activepieces engine has been provisioned yet.");
+    }
+    const base = apBaseUrl(row.hostPort);
+
+    const server = await prisma.mCPServer.findFirst({
+      where: { tenantId, workspaceId, name: ACTIVEPIECES_SERVER_NAME },
+    });
+    const sessionEnc = (server?.config as Record<string, unknown> | null)?.apSessionEnc;
+    if (typeof sessionEnc !== "string") {
+      // No stored session (engine still booting or provisioned before this
+      // feature) — open the engine root; AP will ask the user to sign in.
+      return res.json({ url: base, authenticated: false });
+    }
+    let session: string;
+    try {
+      session = decryptSecret(sessionEnc);
+    } catch {
+      return res.json({ url: base, authenticated: false });
+    }
+    const url = `${base}/authenticate?response=${encodeURIComponent(session)}`;
+    res.json({ url, authenticated: true });
   }
 );

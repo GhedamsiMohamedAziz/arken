@@ -474,6 +474,10 @@ export const connectorsApi = {
   status(workspaceId: string): Promise<ConnectorsStatus> {
     return request(`/api/workspaces/${workspaceId}/connectors/status`)
   },
+  /** A deep-link that opens the tenant engine already logged in (no sign-in wall). */
+  connectUrl(workspaceId: string): Promise<{ url: string; authenticated: boolean }> {
+    return request(`/api/workspaces/${workspaceId}/connectors/connect-url`)
+  },
 }
 
 /* ---------- Automations: hooks, schedules, trigger activity ---------- */

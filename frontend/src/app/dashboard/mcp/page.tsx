@@ -1474,13 +1474,30 @@ function ConnectorDetail({
   connected,
   engine,
   baseUrl,
+  workspaceId,
 }: {
   connector: Connector
   connected: boolean
   engine: ConnectorsStatus['engine']
   baseUrl?: string
+  workspaceId: string
 }) {
   const engineReady = engine === 'RUNNING' && !!baseUrl
+
+  // Open the engine already logged in: pop a blank tab synchronously (so the
+  // browser doesn't block it), then point it at the authenticated deep-link
+  // from the backend. Falls back to the raw engine URL if that fetch fails.
+  function openEngine() {
+    const tab = window.open('', '_blank', 'noopener,noreferrer')
+    connectorsApi
+      .connectUrl(workspaceId)
+      .then(({ url }) => {
+        if (tab) tab.location.href = url
+      })
+      .catch(() => {
+        if (tab && baseUrl) tab.location.href = baseUrl
+      })
+  }
   return (
     <div className="space-y-6 px-4 pb-8">
       <p className="text-muted-foreground text-sm">
@@ -1575,7 +1592,7 @@ function ConnectorDetail({
             <Button
               className="w-full"
               variant={connected ? 'outline' : 'default'}
-              onClick={() => window.open(baseUrl, '_blank', 'noopener,noreferrer')}
+              onClick={openEngine}
             >
               {connected ? <CheckCircleIcon weight="fill" /> : <PlugsConnectedIcon />}
               {connected ? 'Manage connection' : 'Connect'}
@@ -1894,6 +1911,7 @@ function AppConnectorsSection({ workspaceId }: { workspaceId: string }) {
                 connected={connectedSet.has(selected.name)}
                 engine={engine}
                 baseUrl={baseUrl}
+                workspaceId={workspaceId}
               />
             </>
           )}
