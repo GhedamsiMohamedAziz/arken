@@ -1492,22 +1492,12 @@ function ConnectorDetail({
   // open without it and sever `opener` after navigating.
   function openEngine() {
     const tab = window.open('about:blank', '_blank')
-    const primedKey = `ap-session-primed-${workspaceId}`
-    let primed = false
-    try {
-      primed = sessionStorage.getItem(primedKey) === '1'
-    } catch {
-      /* sessionStorage unavailable */
-    }
     connectorsApi
       .connectUrl(workspaceId, connector.pieceName, connector.displayName)
       .then(({ url, connectionsUrl }) => {
-        try {
-          sessionStorage.setItem(primedKey, '1')
-        } catch {
-          /* ignore */
-        }
-        const dest = primed && connectionsUrl ? connectionsUrl : url
+        // Go straight to the app's connection page; fall back to /authenticate
+        // (which establishes the session) if there's no direct link.
+        const dest = connectionsUrl || url
         if (tab) {
           tab.opener = null
           tab.location.href = dest
