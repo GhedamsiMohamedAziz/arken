@@ -222,11 +222,10 @@ function renderCapabilities(caps: Capability[]): string {
     ? [
         "",
         "HOW TO USE Activepieces (the 700+ app engine — GitHub, Slack, Gmail, Notion, Stripe, …):",
-        '  1. Find the right app/action — ap_research_pieces{forIntent:"send a message to a Slack channel"}. Pass forIntent (a plain-English GOAL), NOT `query`.',
-        '  2. Inspect an app\'s exact inputs — ap_get_piece_props{pieceName:"@activepieces/piece-github", type:"action", actionOrTriggerName:"create_issue"}. All three args are required.',
-        '  3. Run it — ap_run_action with the pieceName, the action name, and its inputs.',
-        "  A piece must be CONNECTED (a connection exists in this workspace's engine) before ap_run_action can use it. Check ap_list_connections; if the app isn't connected, say so plainly — do not pretend it ran.",
-        "  Piece names look like \"@activepieces/piece-<app>\" (e.g. @activepieces/piece-github). To use GitHub/Slack/etc., go through Activepieces — there is no separate GitHub/Slack tool.",
+        '  1. ap_list_connections FIRST → note the connected app\'s externalId (e.g. "arken_github"). If the app you need is NOT in the list, it is not connected: say so plainly, do not fake a result.',
+        '  2. ap_research_pieces{forIntent:"<plain-English goal>"} to find the piece (pass forIntent, NOT `query`); then ap_get_piece_props{pieceName:"@activepieces/piece-github", type:"action", actionOrTriggerName:"create_issue"} for its exact inputs (all three args required).',
+        '  3. ap_run_action{pieceName, actionName, connectionExternalId:"<externalId from step 1>", input:{…}}. connectionExternalId is REQUIRED for any app needing auth — WITHOUT it the action runs UNAUTHENTICATED and silently returns nothing (a common failure). Same for dropdowns: ap_resolve_property_options needs auth:"<externalId>".',
+        "  Piece names look like \"@activepieces/piece-<app>\" (e.g. @activepieces/piece-github). GitHub/Slack/etc. all go through Activepieces — there is no separate GitHub/Slack tool.",
       ]
     : [];
 
