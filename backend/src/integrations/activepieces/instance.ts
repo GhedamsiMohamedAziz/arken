@@ -1,4 +1,5 @@
 import { createServer } from "net";
+import { createHmac } from "crypto";
 import type { TenantActivepieces } from "@prisma/client";
 import { ApInstanceStatus } from "@prisma/client";
 import { docker } from "../../lib/docker";
@@ -19,9 +20,17 @@ import { HttpError } from "../../middleware/error";
  * http://localhost:<hostPort>.
  */
 
-export const AP_HEALTH_TIMEOUT_MS = 90_000;
+export const AP_HEALTH_TIMEOUT_MS = 150_000;
 const AP_HEALTH_INTERVAL_MS = 3_000;
 const AP_HEALTH_PROBE_TIMEOUT_MS = 5_000;
+
+/**
+ * Deterministic per-tenant secret for an AP instance's crypto env, keyed by
+ * Arken's own JWT secret so it is not derivable from the tenantId alone and
+ * stays stable across restarts (the persisted volume must remain decryptable).
+ */
+const apSecret = (tenantId: string, purpose: "enc" | "jwt") =>
+  createHmac("sha256", config.JWT_SECRET).update(`ap-${purpose}:${tenantId}`).digest("hex");
 
 export const apContainerName = (tenantId: string) => `arken-ap-${tenantId}`;
 export const apVolumeName = (tenantId: string) => `arken-ap-${tenantId}`;
@@ -212,7 +221,14 @@ export async function ensureTenantInstance(tenantId: string): Promise<TenantInst
           "AP_DB_TYPE=PGLITE",
           "AP_REDIS_TYPE=MEMORY",
           "AP_QUEUE_MODE=MEMORY",
+          "AP_EXECUTION_MODE=UNSANDBOXED",
           "AP_TELEMETRY_ENABLED=false",
+          // Provide the crypto secrets up front so the worker doesn't race the
+          // app on first boot generating settings.json (which crashes it on a
+          // fresh volume). Derived from Arken's secret + tenantId → stable
+          // across restarts so the persisted volume stays decryptable.
+          `AP_ENCRYPTION_KEY=${apSecret(tenantId, "enc").slice(0, 32)}`,
+          `AP_JWT_SECRET=${apSecret(tenantId, "jwt")}`,
         ],
         ExposedPorts: { "80/tcp": {} },
         HostConfig: {
