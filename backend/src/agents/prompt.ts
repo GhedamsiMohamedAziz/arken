@@ -121,9 +121,18 @@ export async function computeCapabilities(
     // MCP-transport servers expose dynamically discovered tools with rich
     // descriptions — surface them (truncated) so the model can pick the right one.
     const mcpTools = isMcpServer(s) ? discoveredToolsOf(s) : [];
+    // The Activepieces engine is a generic HTTP/MCP server, but "HTTP API" tells
+    // the model nothing — label it for what it is so it reaches for it.
+    const isAp = s.name === "activepieces";
     caps.push({
-      label: mcpTools.length > 0 ? `${info.label} (MCP)` : info.label,
-      purpose: info.purpose,
+      label: isAp
+        ? "Activepieces automation (700+ apps: Slack, Gmail, Notion, HubSpot, Stripe… — run any of them)"
+        : mcpTools.length > 0
+          ? `${info.label} (MCP)`
+          : info.label,
+      purpose: isAp
+        ? "execute actions on 700+ external apps via ap_run_action, and manage automation flows/connections"
+        : info.purpose,
       server: s.name,
       tools: allowedToolsOf(s),
       available,
