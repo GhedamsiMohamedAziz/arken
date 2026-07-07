@@ -87,9 +87,28 @@ interface Capability {
   tools: string[];
   available: boolean;
   reason?: string; // why it is unavailable (only when available === false)
-  // For MCP servers with discovered tools: name → description, so the model
-  // knows what each dynamically discovered tool actually does.
-  toolDescriptions?: { name: string; description: string }[];
+  // For MCP servers with discovered tools: name → args signature + description,
+  // so the model calls each tool with the RIGHT arguments (not guessed ones).
+  toolDescriptions?: { name: string; args: string; description: string }[];
+}
+
+/**
+ * Compact argument signature from a JSON-Schema, e.g. "forIntent: string!, locale: string".
+ * Required args get a trailing "!". Keeps the prompt precise so the model stops
+ * guessing arg names (e.g. `query` instead of `forIntent`).
+ */
+function argSignature(inputSchema: unknown): string {
+  const s = inputSchema as { properties?: Record<string, { type?: string; enum?: unknown[] }>; required?: string[] } | undefined;
+  const props = s?.properties;
+  if (!props || typeof props !== "object") return "";
+  const required = new Set(Array.isArray(s?.required) ? s.required : []);
+  const parts = Object.entries(props)
+    .slice(0, 8)
+    .map(([name, def]) => {
+      const type = Array.isArray(def?.enum) ? def.enum.map((v) => JSON.stringify(v)).slice(0, 4).join("|") : def?.type ?? "any";
+      return `${name}: ${type}${required.has(name) ? "!" : ""}`;
+    });
+  return parts.join(", ");
 }
 
 /** The tools actually usable by a run in this workspace, right now. */
@@ -141,6 +160,7 @@ export async function computeCapabilities(
         ? {
             toolDescriptions: mcpTools.map((t) => ({
               name: t.name,
+              args: argSignature((t as { inputSchema?: unknown }).inputSchema),
               description:
                 t.description.length > MAX_TOOL_DESC
                   ? `${t.description.slice(0, MAX_TOOL_DESC)}…`
@@ -167,7 +187,10 @@ function renderCapabilities(caps: Capability[]): string {
   // treating the server as reference docs and hallucinating results instead of
   // calling it. Cap what we show; the full set is still callable.
   const MAX_TOOLS = 16;
-  const MAX_DESCS = 8;
+  const MAX_DESCS = 12;
+  // Surface the tools an agent actually reaches for first, so the capped detail
+  // list shows what matters (run an app, research it) not flow-builder internals.
+  const PRIORITY = /run_action|research_pieces|get_piece_props|list_connections|list_tables|find_records|list_flows/;
   const lines = caps.map((c) => {
     let tools: string;
     if (!c.tools.length) tools = "(no tools enabled)";
@@ -177,17 +200,35 @@ function renderCapabilities(caps: Capability[]): string {
       return `- ${c.label} — ${c.purpose}. UNAVAILABLE (${c.reason}); do not call it, and do not try to set it up yourself.`;
     }
     const head = `- ${c.label} — ${c.purpose}. READY: call it with server="${c.server}", tools: ${tools}.`;
-    // For discovered MCP tools, list a few with descriptions so the model can
-    // match the task to the right tool — capped to keep the prompt callable.
+    // For discovered MCP tools, list each with its EXACT args + a description so
+    // the model calls it correctly (right arg names, no guessing).
     if (c.toolDescriptions && c.toolDescriptions.length > 0) {
-      const detail = c.toolDescriptions
+      const ordered = [...c.toolDescriptions].sort(
+        (a, b) => Number(PRIORITY.test(b.name)) - Number(PRIORITY.test(a.name))
+      );
+      const detail = ordered
         .slice(0, MAX_DESCS)
-        .map((t) => `    · ${t.name}${t.description ? ` — ${t.description}` : ""}`)
+        .map((t) => `    · ${t.name}(${t.args})${t.description ? ` — ${t.description}` : ""}`)
         .join("\n");
       return `${head}\n${detail}`;
     }
     return head;
   });
+
+  // Detailed playbook for the Activepieces engine — the standard flow + the exact
+  // arg names (the model kept guessing `query` instead of `forIntent`).
+  const hasAp = caps.some((c) => c.server === "activepieces" && c.available);
+  const playbook = hasAp
+    ? [
+        "",
+        "HOW TO USE Activepieces (the 700+ app engine — GitHub, Slack, Gmail, Notion, Stripe, …):",
+        '  1. Find the right app/action — ap_research_pieces{forIntent:"send a message to a Slack channel"}. Pass forIntent (a plain-English GOAL), NOT `query`.',
+        '  2. Inspect an app\'s exact inputs — ap_get_piece_props{pieceName:"@activepieces/piece-github", type:"action", actionOrTriggerName:"create_issue"}. All three args are required.',
+        '  3. Run it — ap_run_action with the pieceName, the action name, and its inputs.',
+        "  A piece must be CONNECTED (a connection exists in this workspace's engine) before ap_run_action can use it. Check ap_list_connections; if the app isn't connected, say so plainly — do not pretend it ran.",
+        "  Piece names look like \"@activepieces/piece-<app>\" (e.g. @activepieces/piece-github). To use GitHub/Slack/etc., go through Activepieces — there is no separate GitHub/Slack tool.",
+      ]
+    : [];
 
   // A concrete, ready-to-run example using this workspace's real server names so
   // the model copies the exact call instead of guessing a provider-branded name.
@@ -214,6 +255,7 @@ function renderCapabilities(caps: Capability[]): string {
     "emit the tool_call and WAIT for the real result before answering.",
     "",
     ...lines,
+    ...playbook,
     ...(exampleLine ? ["", exampleLine] : []),
     "",
     "If a capability you need is not listed or is marked UNAVAILABLE, say so in your output — do not fabricate it.",
