@@ -269,6 +269,51 @@ describe("runFlow — loop", () => {
   });
 });
 
+describe("runFlow — native connection auth (Activepieces-free app actions)", () => {
+  it("injects a stored connection token into the http Authorization header", async () => {
+    let sentAuth: string | null = null
+    const fakeFetch = (async (_url: string, init?: RequestInit) => {
+      const h = new Headers(init?.headers)
+      sentAuth = h.get('authorization')
+      return new Response(JSON.stringify([{ name: 'arken', private: true }]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as unknown as typeof fetch
+    // The workspace has a connected GitHub account → resolver returns its token.
+    const resolveConnectionToken = vi.fn(async (ref: string) =>
+      ref === 'github' ? 'gho_realtoken123' : null,
+    )
+    const def: FlowDefinition = {
+      trigger: { type: 'webhook' },
+      steps: [
+        {
+          id: 'repos',
+          piece: 'http',
+          inputs: { url: 'https://api.github.com/user/repos', connection: 'github' },
+        },
+      ],
+    }
+    const res = await runFlow(def, {}, { fetch: fakeFetch, resolveConnectionToken })
+    expect(res.status).toBe('SUCCEEDED')
+    // The native engine authenticated the call with the stored token — no AP.
+    expect(sentAuth).toBe('Bearer gho_realtoken123')
+    expect(res.output).toEqual({ status: 200, body: [{ name: 'arken', private: true }] })
+    expect(resolveConnectionToken).toHaveBeenCalledWith('github')
+  })
+
+  it("fails clearly when the workspace has no connected account", async () => {
+    const def: FlowDefinition = {
+      trigger: { type: 'webhook' },
+      steps: [{ id: 'repos', piece: 'http', inputs: { url: 'https://api.github.com/user/repos', connection: 'github' } }],
+    }
+    // Default resolver returns null (nothing connected).
+    const res = await runFlow(def, {})
+    expect(res.status).toBe('FAILED')
+    expect(res.error).toContain('no connected "github" account')
+  })
+})
+
 describe("runFlow — http SSRF guard", () => {
   const httpFlow = (url: string): FlowDefinition => ({
     trigger: { type: "webhook" },

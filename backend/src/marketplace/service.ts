@@ -5,6 +5,7 @@ import { logger } from "../logger";
 import { HttpError, notFound } from "../middleware/error";
 import { createRun } from "../services/run.service";
 import { notifyWorkspaceOwner } from "../services/notification.service";
+import { resolveWorkspaceConnectionToken } from "../mcp/mcp.service";
 import { runFlow, type FlowContext, type FlowDefinition, type FlowStep } from "./flow-engine";
 
 /* ---------- catalog reads ---------- */
@@ -298,6 +299,9 @@ export async function runFlowNow(tenantId: string, flowId: string, trigger: unkn
   const result = await runFlow(definition, trigger ?? {}, {
     runAgent: makeRunAgent(tenantId, flow.workspaceId),
     log: (msg) => logger.info({ flowId: flow.id }, `[flow] ${msg}`),
+    // Native app auth: an `http` step with `connection: "github"` gets the
+    // workspace's stored OAuth token injected — no Activepieces at runtime.
+    resolveConnectionToken: (ref) => resolveWorkspaceConnectionToken(tenantId, flow.workspaceId, ref),
   });
 
   const flowRun = await prisma.flowRun.update({

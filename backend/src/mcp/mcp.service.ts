@@ -595,6 +595,38 @@ export async function getAccessToken(server: ServerWithConnection): Promise<stri
   return flight;
 }
 
+/** Maps a flow's `connection: "<ref>"` to the native MCP server type it needs. */
+const CONNECTION_REF_TYPE: Record<string, MCPServerType> = {
+  github: MCPServerType.GITHUB,
+  slack: MCPServerType.SLACK,
+  google: MCPServerType.GOOGLE,
+};
+
+/**
+ * Resolves a flow's `connection` ref (e.g. "github") to the workspace's stored
+ * bearer token (with refresh), or null when there is no connected account. This
+ * lets the native flow engine authenticate app calls from the SAME per-workspace
+ * credential store the MCP tools use — so imported flows run without Activepieces.
+ */
+export async function resolveWorkspaceConnectionToken(
+  tenantId: string,
+  workspaceId: string,
+  ref: string
+): Promise<string | null> {
+  const type = CONNECTION_REF_TYPE[ref.trim().toLowerCase()];
+  if (!type) return null;
+  const server = await prisma.mCPServer.findFirst({
+    where: { tenantId, workspaceId, type, enabled: true },
+    include: { connection: true },
+  });
+  if (!server || server.connection?.status !== MCPConnectionStatus.CONNECTED) return null;
+  try {
+    return await getAccessToken(server);
+  } catch {
+    return null;
+  }
+}
+
 export async function disconnectServer(tenantId: string, serverId: string): Promise<void> {
   const server = await getServer(tenantId, serverId);
   const connection = server.connection;

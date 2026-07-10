@@ -78,12 +78,20 @@ export interface FlowEngineDeps {
   /** Runs an Arken agent for `agent` steps and unimplemented pieces. */
   runAgent?: (input: { agentId?: string; task: string; maxRounds?: number; ctx: FlowContext }) => Promise<unknown>;
   log?: (message: string) => void;
+  /**
+   * Resolves a named app connection (e.g. "github") to a bearer token for the
+   * running workspace, or null if not connected. This is how a flow authenticates
+   * an `http` step natively — the same per-workspace credential store the MCP
+   * tools use — so imported flows run WITHOUT Activepieces at runtime.
+   */
+  resolveConnectionToken?: (ref: string) => Promise<string | null>;
 }
 
 interface ResolvedDeps {
   fetch: typeof fetch;
   runAgent: (input: { agentId?: string; task: string; maxRounds?: number; ctx: FlowContext }) => Promise<unknown>;
   log: (message: string) => void;
+  resolveConnectionToken: (ref: string) => Promise<string | null>;
 }
 
 function resolveDeps(deps: FlowEngineDeps): ResolvedDeps {
@@ -95,6 +103,7 @@ function resolveDeps(deps: FlowEngineDeps): ResolvedDeps {
         throw new Error("This step needs an agent, but no agent runner is configured.");
       }),
     log: deps.log ?? (() => undefined),
+    resolveConnectionToken: deps.resolveConnectionToken ?? (async () => null),
   };
 }
 
@@ -308,6 +317,16 @@ const PIECES: Record<string, PieceHandler> = {
     assertSafeHttpUrl(url);
     const method = String(inputs.method ?? "GET").toUpperCase();
     const headers = (inputs.headers as Record<string, string> | undefined) ?? {};
+    // Native auth: `connection: "github"` injects the workspace's stored bearer
+    // token for that app — the same credential store the MCP tools use — so an
+    // imported flow authenticates real app calls WITHOUT Activepieces at runtime.
+    if (inputs.connection && !headers.authorization && !headers.Authorization) {
+      const token = await deps.resolveConnectionToken(String(inputs.connection));
+      if (!token) {
+        throw new Error(`http step: no connected "${inputs.connection}" account for this workspace`);
+      }
+      headers.authorization = `Bearer ${token}`;
+    }
     const hasBody = inputs.body !== undefined && method !== "GET" && method !== "HEAD";
     const res = await safeFetch(
       url,
