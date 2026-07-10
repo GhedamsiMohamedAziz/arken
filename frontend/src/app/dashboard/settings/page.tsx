@@ -45,6 +45,8 @@ import { Reveal } from '@/components/reveal'
 import { formatRelative } from '@/components/status-badge'
 import { api, type Preferences } from '@/lib/api'
 import { platformApi, type AuditEntry, type Org, type Sso } from '@/lib/platform-api'
+import Link from 'next/link'
+import { billingApi, type BillingEntitlements } from '@/lib/billing-api'
 import { useAuth } from '@/lib/auth'
 import { cn } from '@/lib/utils'
 
@@ -560,6 +562,67 @@ function OrganizationCard() {
   )
 }
 
+/* ---------- Plan-feature gating ---------- */
+
+/**
+ * Whether the current plan includes a feature entitlement. `null` while loading.
+ * Fails OPEN on a billing hiccup (returns true) so a transient error never hides
+ * a feature the tenant actually paid for. `enabled` skips the fetch (e.g. when
+ * the viewer isn't an admin and the card is hidden anyway).
+ */
+function useFeatureEntitled(feature: keyof BillingEntitlements['features'], enabled: boolean) {
+  const [entitled, setEntitled] = useState<boolean | null>(null)
+  useEffect(() => {
+    if (!enabled) return
+    let active = true
+    billingApi
+      .get()
+      .then((b) => {
+        if (active) setEntitled(b.entitlements.features[feature])
+      })
+      .catch(() => {
+        if (active) setEntitled(true)
+      })
+    return () => {
+      active = false
+    }
+  }, [feature, enabled])
+  return entitled
+}
+
+/** Shown in place of a gated card when the plan doesn't include the feature. */
+function FeatureUpsellCard({
+  title,
+  icon,
+  plan,
+  blurb,
+}: {
+  title: string
+  icon: ReactNode
+  plan: string
+  blurb: string
+}) {
+  return (
+    <Card data-reveal>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          {icon}
+          {title}
+        </CardTitle>
+        <CardDescription>{blurb}</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <div className="bg-muted/40 flex items-center justify-between gap-3 rounded-lg px-4 py-3">
+          <p className="text-muted-foreground text-sm">Included on the {plan} plan.</p>
+          <Button asChild size="sm">
+            <Link href="/dashboard/costs">Upgrade</Link>
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
 /* ---------- Audit log ---------- */
 
 function describeAudit(e: AuditEntry): string {
@@ -590,12 +653,14 @@ function describeAudit(e: AuditEntry): string {
 function AuditLogCard() {
   const { user } = useAuth()
   const isAdmin = user?.role === 'OWNER' || user?.role === 'ADMIN'
+  const entitled = useFeatureEntitled('audit', isAdmin)
   const [entries, setEntries] = useState<AuditEntry[] | null>(null)
   const [cursor, setCursor] = useState<string | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
 
   useEffect(() => {
-    if (!isAdmin) return
+    // Only fetch once we know the plan includes audit — avoids a guaranteed 402.
+    if (!isAdmin || entitled !== true) return
     platformApi
       .listAudit({ limit: 15 })
       .then(({ entries, nextCursor }) => {
@@ -603,7 +668,7 @@ function AuditLogCard() {
         setCursor(nextCursor)
       })
       .catch(() => setEntries([]))
-  }, [isAdmin])
+  }, [isAdmin, entitled])
 
   async function loadMore() {
     if (!cursor) return
@@ -618,6 +683,16 @@ function AuditLogCard() {
   }
 
   if (!isAdmin) return null
+  if (entitled === null) return <Skeleton className="h-64 w-full rounded-xl" />
+  if (!entitled)
+    return (
+      <FeatureUpsellCard
+        title="Audit log"
+        icon={<ClockCounterClockwiseIcon className="text-primary size-4.5" />}
+        plan="Team"
+        blurb="A record of every governance action across your organization."
+      />
+    )
 
   return (
     <Card data-reveal>
@@ -689,6 +764,7 @@ function SsoCard() {
   const { user } = useAuth()
   const isAdmin = user?.role === 'OWNER' || user?.role === 'ADMIN'
   const isOwner = user?.role === 'OWNER'
+  const entitled = useFeatureEntitled('sso', isAdmin)
   const [sso, setSso] = useState<Sso | null>(null)
   const [domain, setDomain] = useState('')
   const [connectionId, setConnectionId] = useState('')
@@ -698,7 +774,8 @@ function SsoCard() {
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!isAdmin) return
+    // Only fetch once we know the plan includes SSO — avoids a guaranteed 402.
+    if (!isAdmin || entitled !== true) return
     platformApi
       .getSso()
       .then(({ sso }) => {
@@ -708,7 +785,7 @@ function SsoCard() {
         setEnabled(sso.enabled)
       })
       .catch(() => setError('Unable to load SSO settings.'))
-  }, [isAdmin])
+  }, [isAdmin, entitled])
 
   async function handleSave(e: FormEvent) {
     e.preventDefault()
@@ -731,6 +808,16 @@ function SsoCard() {
   }
 
   if (!isAdmin) return null
+  if (entitled === null) return <Skeleton className="h-64 w-full rounded-xl" />
+  if (!entitled)
+    return (
+      <FeatureUpsellCard
+        title="Single sign-on"
+        icon={<ShieldCheckIcon className="text-primary size-4.5" />}
+        plan="Enterprise"
+        blurb="Let your team sign in through your identity provider."
+      />
+    )
   if (!sso) return <Skeleton className="h-64 w-full rounded-xl" />
 
   return (

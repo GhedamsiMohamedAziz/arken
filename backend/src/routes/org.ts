@@ -6,6 +6,7 @@ import { validateBody } from "../middleware/error";
 import { getOrg, updateOrg } from "../services/org.service";
 import { exportAuditCsv, listAudit, recordAudit } from "../services/audit.service";
 import { getSso, upsertSso } from "../services/sso.service";
+import { assertFeatureEntitled } from "../billing/metering";
 
 export const orgRouter = Router();
 orgRouter.use(requireAuth);
@@ -39,16 +40,20 @@ orgRouter.patch(
   }
 );
 
-// The audit log — governance actions across the tenant. ADMIN+ only.
+// The audit log — governance actions across the tenant. ADMIN+ only, and only
+// on plans that include the `audit` entitlement (Team+). The role gate says WHO
+// may read it; the entitlement gate says whether the plan includes it at all.
 orgRouter.get("/audit", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
+  await assertFeatureEntitled(req.auth!.tenantId, "audit");
   const cursor = typeof req.query.cursor === "string" ? req.query.cursor : undefined;
   const limit = typeof req.query.limit === "string" ? Number(req.query.limit) : undefined;
   res.json(await listAudit(req.auth!.tenantId, { cursor, limit }));
 });
 
-// Full audit log as a CSV download (ADMIN+). The httpOnly session cookie rides
-// the same-origin request (Next proxies /api → backend), so a plain link works.
+// Full audit log as a CSV download (ADMIN+, Team+). The httpOnly session cookie
+// rides the same-origin request (Next proxies /api → backend), so a link works.
 orgRouter.get("/audit/export", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
+  await assertFeatureEntitled(req.auth!.tenantId, "audit");
   const csv = await exportAuditCsv(req.auth!.tenantId);
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
   res.setHeader("Content-Disposition", 'attachment; filename="arken-audit-log.csv"');
@@ -58,6 +63,7 @@ orgRouter.get("/audit/export", requireRole(Role.ADMIN), async (req: AuthedReques
 /* ---------- SSO configuration (Enterprise) ---------- */
 
 orgRouter.get("/sso", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
+  await assertFeatureEntitled(req.auth!.tenantId, "sso");
   res.json({ sso: await getSso(req.auth!.tenantId) });
 });
 
@@ -77,6 +83,7 @@ orgRouter.put(
   requireRole(Role.OWNER),
   validateBody(SsoSchema),
   async (req: AuthedRequest, res: Response) => {
+    await assertFeatureEntitled(req.auth!.tenantId, "sso");
     const sso = await upsertSso(req.auth!.tenantId, req.body);
     await recordAudit({
       tenantId: req.auth!.tenantId,

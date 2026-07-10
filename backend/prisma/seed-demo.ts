@@ -816,6 +816,16 @@ async function main(): Promise<void> {
   });
   tenantId = tenant.id;
 
+  // Put the demo on a TEAM plan so entitlement gates (audit, rbac, remoteMcp)
+  // pass — the demo showcases the governance surface, and TEAM includes audit.
+  // Without an explicit subscription the tenant falls back to implicit FREE and
+  // its own seeded audit log would 402 once enforcement is on.
+  await prisma.subscription.upsert({
+    where: { tenantId: tenant.id },
+    update: { plan: "TEAM", status: "ACTIVE" },
+    create: { tenantId: tenant.id, plan: "TEAM", status: "ACTIVE", currentPeriodStart: new Date() },
+  });
+
   const passwordHash = await bcrypt.hash(DEMO_PASSWORD, 10);
   const user = await prisma.user.upsert({
     where: { email: DEMO_EMAIL },

@@ -3,7 +3,7 @@ import { prisma } from "../prisma";
 import { config } from "../config";
 import { logger } from "../logger";
 import { HttpError } from "../middleware/error";
-import { entitlementsFor, isUnlimited } from "./plans";
+import { entitlementsFor, isUnlimited, type Entitlements } from "./plans";
 
 /**
  * Loud spend-cap alert (flagship hardening): when the cap is hit, runs start
@@ -174,10 +174,23 @@ export async function assertWorkspaceCreationAllowed(tenantId: string): Promise<
 }
 
 /**
- * Remote-MCP feature gate. No-op unless `BILLING_ENFORCE_QUOTAS` is on. Throws
- * a 402 when the tenant's plan does not include the `remoteMcp` entitlement.
+ * Generic plan-feature gate. No-op unless `BILLING_ENFORCE_QUOTAS` is on. Throws
+ * a 402 when the tenant's plan does not include the named feature entitlement.
+ * The single source of truth for "is this paid feature usable on this plan" —
+ * routes/services call this instead of trusting role checks alone (a role gate
+ * says WHO may act, not whether the plan includes the capability at all).
  */
-export async function assertRemoteMcpAllowed(tenantId: string): Promise<void> {
+type PlanFeature = keyof Entitlements["features"];
+
+const FEATURE_UPSELL: Record<PlanFeature, string> = {
+  remoteMcp: "Remote MCP servers are not included in your plan. Upgrade to Pro or higher.",
+  rbac: "Role-based access control is not included in your plan. Upgrade to Team or higher.",
+  audit: "The audit log is not included in your plan. Upgrade to Team or higher.",
+  sso: "Single sign-on is an Enterprise feature. Contact us to upgrade.",
+  vpc: "VPC deployment is an Enterprise feature. Contact us to upgrade.",
+};
+
+export async function assertFeatureEntitled(tenantId: string, feature: PlanFeature): Promise<void> {
   if (!config.BILLING_ENFORCE_QUOTAS) return;
 
   const sub = await prisma.subscription.findUnique({
@@ -185,13 +198,17 @@ export async function assertRemoteMcpAllowed(tenantId: string): Promise<void> {
     select: { plan: true },
   });
   const ent = entitlementsFor(sub?.plan ?? "FREE");
-  if (!ent.features.remoteMcp) {
-    throw new HttpError(
-      402,
-      "FEATURE_NOT_IN_PLAN",
-      "Remote MCP servers are not included in your plan. Upgrade to Pro or higher."
-    );
+  if (!ent.features[feature]) {
+    throw new HttpError(402, "FEATURE_NOT_IN_PLAN", FEATURE_UPSELL[feature]);
   }
+}
+
+/**
+ * Remote-MCP feature gate. No-op unless `BILLING_ENFORCE_QUOTAS` is on. Throws
+ * a 402 when the tenant's plan does not include the `remoteMcp` entitlement.
+ */
+export async function assertRemoteMcpAllowed(tenantId: string): Promise<void> {
+  return assertFeatureEntitled(tenantId, "remoteMcp");
 }
 
 /**
