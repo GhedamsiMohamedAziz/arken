@@ -10,6 +10,8 @@ import {
   getTriggerRunDetail,
   listModelPricing,
   listTriggerRuns,
+  lookupTenants,
+  lookupWorkspaces,
   updateModelPricing,
 } from "./admin.service";
 
@@ -92,6 +94,32 @@ adminRouter.get(
 adminRouter.get("/triggerdev/runs/:id", async (req: AuthedRequest, res: Response) => {
   res.json(await getTriggerRunDetail(String(req.params.id)));
 });
+
+/* ---------- Tenant / workspace lookup (searchable filters) ---------- */
+
+const LookupQuerySchema = z.object({
+  q: z.string().max(200).optional().default(""),
+});
+
+/** GET /api/admin/lookup/tenants?q= — [{ id, label }] by name (contains). */
+adminRouter.get(
+  "/lookup/tenants",
+  validateQuery(LookupQuerySchema),
+  async (req: AuthedRequest, res: Response) => {
+    const query = res.locals.query as z.infer<typeof LookupQuerySchema>;
+    res.json({ results: await lookupTenants(query.q) });
+  }
+);
+
+/** GET /api/admin/lookup/workspaces?q= — [{ id, label }] by name (contains). */
+adminRouter.get(
+  "/lookup/workspaces",
+  validateQuery(LookupQuerySchema),
+  async (req: AuthedRequest, res: Response) => {
+    const query = res.locals.query as z.infer<typeof LookupQuerySchema>;
+    res.json({ results: await lookupWorkspaces(query.q) });
+  }
+);
 
 /* ---------- Model catalog (ModelPricing) ---------- */
 

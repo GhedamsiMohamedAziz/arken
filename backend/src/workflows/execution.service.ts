@@ -144,16 +144,19 @@ const APPROVAL_TTL_MS = 24 * 60 * 60_000;
 
 async function runExecution(
   executionId: string,
-  opts: { resume?: boolean } = {}
+  opts: { resume?: boolean; retry?: boolean } = {}
 ): Promise<void> {
   const exec = await prisma.workflowExecution.findUnique({
     where: { id: executionId },
     include: { workflow: { include: { steps: true } } },
   });
+  // Resume continues an approval-paused run (WAITING_APPROVAL); retry re-runs a
+  // FAILED run that was reset to PENDING. Both skip already-succeeded steps.
   const expectedStatus = opts.resume
     ? WorkflowExecutionStatus.WAITING_APPROVAL
     : WorkflowExecutionStatus.PENDING;
   if (!exec || exec.status !== expectedStatus) return;
+  const continuing = Boolean(opts.resume || opts.retry);
 
   const log = logger.child({
     tenantId: exec.tenantId,
@@ -176,14 +179,14 @@ async function runExecution(
     where: { id: executionId },
     data: {
       status: WorkflowExecutionStatus.RUNNING,
-      ...(opts.resume ? {} : { startedAt: new Date() }),
+      ...(continuing ? {} : { startedAt: new Date() }),
     },
   });
 
-  // On resume, steps already completed are skipped and the chained
+  // On resume/retry, already-succeeded steps are skipped and the chained
   // {{previous.output}} is rebuilt from the last succeeded step run.
   const doneOrders = new Set<number>();
-  if (opts.resume) {
+  if (continuing) {
     const doneRuns = await prisma.run.findMany({
       where: { workflowExecutionId: executionId, status: RunStatus.SUCCEEDED },
       select: { stepOrder: true },
@@ -192,7 +195,7 @@ async function runExecution(
   }
 
   try {
-    let previousOutput = opts.resume ? await lastStepOutput(executionId) : "";
+    let previousOutput = continuing ? await lastStepOutput(executionId) : "";
 
     for (const step of steps) {
       if (doneOrders.has(step.order)) continue;
@@ -523,6 +526,37 @@ export async function listExecutions(
 }
 
 /** Cancel [P1]: cancels the current step's run and skips the rest. */
+/**
+ * Retries a FAILED execution from its failed step: already-succeeded steps are
+ * kept and skipped, and the run resumes at the step that failed. Only FAILED
+ * executions can be retried.
+ */
+export async function retryExecution(tenantId: string, id: string): Promise<PublicExecution> {
+  const exec = await prisma.workflowExecution.findFirst({ where: { id, tenantId } });
+  if (!exec) throw notFound();
+  if (exec.status !== WorkflowExecutionStatus.FAILED) {
+    throw new HttpError(409, "INVALID_STATE", `Only failed executions can be retried (this one is ${exec.status}).`);
+  }
+
+  // The retry re-runs the remaining steps, each of which creates a Run.
+  await assertRunAllowed(tenantId);
+
+  // Reset to PENDING so runExecution({ retry }) admits it; completed step runs
+  // are preserved and skipped.
+  await prisma.workflowExecution.update({
+    where: { id },
+    data: {
+      status: WorkflowExecutionStatus.PENDING,
+      errorMessage: null,
+      failedStepOrder: null,
+      finishedAt: null,
+    },
+  });
+  cancelFlags.delete(id);
+  enqueueWork(tenantId, `workflow-execution:${id}`, () => runExecution(id, { retry: true }));
+  return getExecution(tenantId, id);
+}
+
 export async function cancelExecution(tenantId: string, id: string): Promise<PublicExecution> {
   const exec = await prisma.workflowExecution.findFirst({ where: { id, tenantId } });
   if (!exec) throw notFound();

@@ -632,8 +632,15 @@ export async function reconcile(): Promise<void> {
     let statusReason = ws.statusReason;
 
     if (!live) {
-      status = WorkspaceStatus.ERROR;
-      statusReason = "Container missing after backend restart.";
+      // A STOPPED workspace legitimately has no container (stopping removes it),
+      // so a missing container is only an error for one we expected to be up.
+      if (ws.status === WorkspaceStatus.STOPPED) {
+        status = WorkspaceStatus.STOPPED;
+        statusReason = null;
+      } else {
+        status = WorkspaceStatus.ERROR;
+        statusReason = "Container missing after backend restart.";
+      }
     } else if (live.State === "running") {
       status = WorkspaceStatus.RUNNING;
       statusReason = null;

@@ -27,6 +27,7 @@ export interface PublicApproval {
   decidedById: string | null;
   decidedByName: string | null;
   decidedAt: string | null;
+  decisionReason: string | null;
   expiresAt: string;
   executionId: string | null;
   stepOrder: number | null;
@@ -44,6 +45,7 @@ function toPublic(a: Approval, decidedByName: string | null = null): PublicAppro
     decidedById: a.decidedById,
     decidedByName,
     decidedAt: a.decidedAt?.toISOString() ?? null,
+    decisionReason: a.decisionReason,
     expiresAt: a.expiresAt.toISOString(),
     executionId: a.executionId,
     stepOrder: a.stepOrder,
@@ -53,17 +55,24 @@ function toPublic(a: Approval, decidedByName: string | null = null): PublicAppro
 
 export async function listApprovals(
   tenantId: string,
-  filters: { status?: ApprovalStatus; limit: number }
-): Promise<PublicApproval[]> {
+  filters: { status?: ApprovalStatus; cursor?: string; limit: number }
+): Promise<{ approvals: PublicApproval[]; nextCursor: string | null }> {
+  // Cursor pagination mirrors listRuns (run.service): fetch limit+1 to detect a
+  // next page, cursor by id with skip:1. Additive — callers passing only
+  // {status,limit} still get the full page and can ignore nextCursor.
   const rows = await prisma.approval.findMany({
     where: { tenantId, ...(filters.status ? { status: filters.status } : {}) },
     orderBy: { createdAt: "desc" },
-    take: filters.limit,
+    take: filters.limit + 1,
+    ...(filters.cursor ? { cursor: { id: filters.cursor }, skip: 1 } : {}),
   });
+
+  const hasMore = rows.length > filters.limit;
+  const page = hasMore ? rows.slice(0, filters.limit) : rows;
 
   // Approval has no relation to User (decider may be deleted) — resolve names
   // in one batch for display.
-  const deciderIds = [...new Set(rows.map((r) => r.decidedById).filter((v): v is string => !!v))];
+  const deciderIds = [...new Set(page.map((r) => r.decidedById).filter((v): v is string => !!v))];
   const users = deciderIds.length
     ? await prisma.user.findMany({
         where: { id: { in: deciderIds } },
@@ -71,7 +80,12 @@ export async function listApprovals(
       })
     : [];
   const nameById = new Map(users.map((u) => [u.id, u.name]));
-  return rows.map((a) => toPublic(a, a.decidedById ? (nameById.get(a.decidedById) ?? null) : null));
+  return {
+    approvals: page.map((a) =>
+      toPublic(a, a.decidedById ? (nameById.get(a.decidedById) ?? null) : null)
+    ),
+    nextCursor: hasMore ? page[page.length - 1].id : null,
+  };
 }
 
 /** Lightweight badge count — polled by the sidebar every 30s. */
@@ -98,12 +112,18 @@ async function decide(
   tenantId: string,
   id: string,
   userId: string,
-  status: ApprovalStatus
+  status: ApprovalStatus,
+  reason?: string | null
 ): Promise<Approval> {
   const approval = await loadPending(tenantId, id);
   const res = await prisma.approval.updateMany({
     where: { id: approval.id, status: ApprovalStatus.PENDING },
-    data: { status, decidedById: userId, decidedAt: new Date() },
+    data: {
+      status,
+      decidedById: userId,
+      decidedAt: new Date(),
+      ...(reason ? { decisionReason: reason } : {}),
+    },
   });
   if (res.count === 0) {
     throw new HttpError(409, "INVALID_STATE", "This approval was already decided.");
@@ -128,15 +148,24 @@ export async function approveApproval(
 export async function rejectApproval(
   tenantId: string,
   id: string,
-  userId: string
+  userId: string,
+  reason?: string
 ): Promise<PublicApproval> {
-  const approval = await decide(tenantId, id, userId, ApprovalStatus.REJECTED);
+  const trimmedReason = reason?.trim() || undefined;
+  const approval = await decide(
+    tenantId,
+    id,
+    userId,
+    ApprovalStatus.REJECTED,
+    trimmedReason ?? null
+  );
   const user = await prisma.user.findUnique({ where: { id: userId }, select: { name: true } });
   const who = user?.name ?? "an administrator";
   if (approval.executionId) {
+    const base = `Step ${approval.stepOrder ?? "?"} rejected by ${who}`;
     await failWaitingExecution(
       approval.executionId,
-      `Step ${approval.stepOrder ?? "?"} rejected by ${who}.`
+      trimmedReason ? `${base}: ${trimmedReason}` : `${base}.`
     );
   }
   logger.info({ approvalId: id, tenantId, userId }, "approval rejected");

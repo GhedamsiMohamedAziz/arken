@@ -1,8 +1,14 @@
-import { Agent, AgentType } from "@prisma/client";
+import { Agent, AgentType, WorkspaceStatus } from "@prisma/client";
 import { prisma } from "../prisma";
 import { HttpError, notFound } from "../middleware/error";
 import { getEnabledModels } from "../llm/pricing";
+import { AGENT_TEMPLATES } from "../agents/templates";
 import { getWorkspace } from "./workspace.service";
+
+/** The seeded default prompt for a template-backed agent type ('' for CUSTOM). */
+function defaultPromptFor(type: AgentType): string {
+  return AGENT_TEMPLATES.find((t) => t.type === type)?.systemPrompt ?? "";
+}
 
 /**
  * An agent's model must exist AND be enabled in the ModelPricing catalog —
@@ -23,10 +29,16 @@ async function assertValidModel(model: string): Promise<void> {
 export interface PublicAgent {
   id: string;
   workspaceId: string;
+  /** Set only by the tenant-wide list (listAllAgents) so the UI can show the
+   *  owning workspace; omitted on per-workspace endpoints. */
+  workspaceName?: string;
   type: AgentType;
   name: string;
   model: string;
   systemPrompt: string;
+  /** Seeded default prompt for this agent's type ('' for CUSTOM) — enables
+   *  "Reset to default" without ever auto-overwriting a customer's edits. */
+  defaultSystemPrompt: string;
   createdAt: string;
 }
 
@@ -38,6 +50,7 @@ export function toPublicAgent(agent: Agent): PublicAgent {
     name: agent.name,
     model: agent.model,
     systemPrompt: agent.systemPrompt,
+    defaultSystemPrompt: defaultPromptFor(agent.type),
     createdAt: agent.createdAt.toISOString(),
   };
 }
@@ -52,6 +65,22 @@ export async function listAgents(
     orderBy: { createdAt: "asc" },
   });
   return rows.map(toPublicAgent);
+}
+
+/**
+ * Every agent across all of the tenant's (non-deleted) workspaces, each carrying
+ * its owning workspace's name. Powers the "All workspaces" agents view.
+ */
+export async function listAllAgents(tenantId: string): Promise<PublicAgent[]> {
+  const rows = await prisma.agent.findMany({
+    where: { tenantId, workspace: { status: { not: WorkspaceStatus.DELETED } } },
+    orderBy: { createdAt: "asc" },
+    include: { workspace: { select: { name: true } } },
+  });
+  return rows.map((agent) => ({
+    ...toPublicAgent(agent),
+    workspaceName: agent.workspace.name,
+  }));
 }
 
 export async function getAgent(tenantId: string, agentId: string): Promise<Agent> {

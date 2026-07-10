@@ -463,9 +463,9 @@ export async function startConnect(
 /** Handles the provider redirect. Returns the frontend URL to redirect to. */
 export async function handleOAuthCallback(code: string, state: string): Promise<string> {
   const success = (name: string) =>
-    `${config.PUBLIC_BASE_URL}/dashboard/mcp?connected=${encodeURIComponent(name)}`;
+    `${config.PUBLIC_BASE_URL}/dashboard/integrations?connected=${encodeURIComponent(name)}`;
   const failure = (reason: string) =>
-    `${config.PUBLIC_BASE_URL}/dashboard/mcp?error=${encodeURIComponent(reason)}`;
+    `${config.PUBLIC_BASE_URL}/dashboard/integrations?error=${encodeURIComponent(reason)}`;
 
   const connection = await prisma.mCPConnection.findFirst({
     where: { oauthState: state, status: MCPConnectionStatus.PENDING_AUTH },

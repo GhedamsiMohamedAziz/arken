@@ -13,6 +13,7 @@ import {
 } from "../services/workspace.service";
 import { createAgent, listAgents } from "../services/agent.service";
 import { createRun } from "../services/run.service";
+import { recordAudit } from "../services/audit.service";
 
 export const workspacesRouter = Router();
 
@@ -33,6 +34,14 @@ workspacesRouter.post(
   validateBody(CreateWorkspaceSchema),
   async (req: AuthedRequest, res: Response) => {
     const ws = await createWorkspace(req.auth!.tenantId, req.auth!.userId, req.body.name);
+    await recordAudit({
+      tenantId: req.auth!.tenantId,
+      actorUserId: req.auth!.userId,
+      action: "workspace.created",
+      targetType: "workspace",
+      targetId: ws.id,
+      targetLabel: ws.name,
+    });
     res.status(201).json({ workspace: ws });
   }
 );
@@ -56,6 +65,14 @@ workspacesRouter.post("/:id/stop", requireRole(Role.ADMIN), async (req: AuthedRe
 workspacesRouter.delete("/:id", requireRole(Role.OWNER), async (req: AuthedRequest, res: Response) => {
   const purge = req.query.purge === "true";
   await deleteWorkspace(req.auth!.tenantId, String(req.params.id), purge);
+  await recordAudit({
+    tenantId: req.auth!.tenantId,
+    actorUserId: req.auth!.userId,
+    action: "workspace.deleted",
+    targetType: "workspace",
+    targetId: String(req.params.id),
+    metadata: { purge },
+  });
   res.json({ message: "Workspace deleted." });
 });
 
@@ -88,6 +105,7 @@ const CreateRunSchema = z.object({
   agentId: z.string().min(1),
   input: z.string().trim().min(1).max(100_000),
   timeoutMs: z.number().int().positive().optional(),
+  rerunOfRunId: z.string().min(1).optional(),
 });
 
 workspacesRouter.post(
@@ -100,6 +118,7 @@ workspacesRouter.post(
       agentId: req.body.agentId,
       input: req.body.input,
       timeoutMs: req.body.timeoutMs,
+      rerunOfRunId: req.body.rerunOfRunId,
       idempotencyKey: typeof idempotencyKey === "string" ? idempotencyKey : undefined,
     });
     res.status(replayed ? 200 : 202).json({ runId: run.id, status: run.status });

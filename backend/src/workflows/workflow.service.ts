@@ -1,4 +1,11 @@
-import { Agent, AgentType, Prisma, Workflow, WorkflowStep } from "@prisma/client";
+import {
+  Agent,
+  AgentType,
+  Prisma,
+  Workflow,
+  WorkflowExecutionStatus,
+  WorkflowStep,
+} from "@prisma/client";
 import { prisma } from "../prisma";
 import { config } from "../config";
 import { HttpError, notFound } from "../middleware/error";
@@ -139,6 +146,71 @@ export async function getWorkflow(
   });
   if (!wf) throw notFound();
   return wf;
+}
+
+export async function updateWorkflow(
+  tenantId: string,
+  id: string,
+  input: { name?: string; description?: string; steps?: StepInput[] }
+): Promise<PublicWorkflow> {
+  const wf = await getWorkflow(tenantId, id); // 404 cross-tenant
+
+  // Executions read the workflow's steps live (incl. on resume), so replacing
+  // them while a run is in flight would corrupt it. Block until all are terminal.
+  if (input.steps) {
+    const active = await prisma.workflowExecution.count({
+      where: {
+        workflowId: wf.id,
+        status: {
+          in: [
+            WorkflowExecutionStatus.PENDING,
+            WorkflowExecutionStatus.RUNNING,
+            WorkflowExecutionStatus.WAITING_APPROVAL,
+          ],
+        },
+      },
+    });
+    if (active > 0) {
+      throw new HttpError(
+        409,
+        "CONFLICT",
+        "This workflow has a run in progress — wait for it to finish before editing its steps."
+      );
+    }
+    validateSteps(input.steps);
+  }
+
+  try {
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.workflow.update({
+        where: { id: wf.id },
+        data: {
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.description !== undefined ? { description: input.description || null } : {}),
+        },
+      });
+      if (input.steps) {
+        // Replace the step set wholesale (orders are validated contiguous from 1).
+        await tx.workflowStep.deleteMany({ where: { workflowId: wf.id } });
+        await tx.workflowStep.createMany({
+          data: input.steps.map((s) => ({
+            workflowId: wf.id,
+            order: s.order,
+            agentType: s.agentType,
+            inputTemplate: s.inputTemplate,
+            requiresApproval: s.requiresApproval ?? false,
+          })),
+        });
+      }
+      return tx.workflow.findFirstOrThrow({ where: { id: wf.id }, include: { steps: true } });
+    });
+    return toPublicWorkflow(updated);
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      throw new HttpError(409, "NAME_TAKEN", "A workflow with this name already exists.");
+    }
+    throw err;
+  }
 }
 
 export async function deleteWorkflow(tenantId: string, id: string): Promise<void> {

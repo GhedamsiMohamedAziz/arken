@@ -1,17 +1,26 @@
 import { Router, Response } from "express";
 import { z } from "zod";
 import { Role } from "@prisma/client";
-import { AuthedRequest, requireAuth, requireRole, signToken } from "../middleware/auth";
+import {
+  AuthedRequest,
+  requireAuth,
+  requireRole,
+  setSessionCookie,
+  signToken,
+} from "../middleware/auth";
 import { validateBody } from "../middleware/error";
 import {
   acceptInvitation,
   createInvitation,
+  inspectInvitation,
   listTeam,
   removeMember,
+  resendInvitation,
   revokeInvitation,
   updateMemberRole,
 } from "../services/invitation.service";
 import { toPublicUser } from "../services/user.service";
+import { recordAudit } from "../services/audit.service";
 
 export const teamRouter = Router();
 
@@ -28,7 +37,17 @@ teamRouter.post("/invitations/accept", validateBody(AcceptSchema), async (req, r
     name: req.body.name,
     password: req.body.password,
   });
-  res.status(201).json({ token: signToken(user), user: toPublicUser(user) });
+  const token = signToken(user);
+  setSessionCookie(res, token);
+  res.status(201).json({ token, user: toPublicUser(user) });
+});
+
+/* ---------- Public: inspect an invitation (frames the signup screen) ---------- */
+
+teamRouter.get("/invitations/inspect", async (req, res) => {
+  const token = typeof req.query.token === "string" ? req.query.token : "";
+  const invitation = await inspectInvitation(token);
+  res.json(invitation);
 });
 
 /* ---------- Authenticated team management ---------- */
@@ -56,7 +75,25 @@ teamRouter.post(
       email: req.body.email,
       role: req.body.role,
     });
+    await recordAudit({
+      tenantId: req.auth!.tenantId,
+      actorUserId: req.auth!.userId,
+      action: "member.invited",
+      targetType: "invitation",
+      targetLabel: req.body.email,
+      metadata: { role: req.body.role },
+    });
     res.status(201).json({ invitation });
+  }
+);
+
+teamRouter.post(
+  "/invitations/:id/resend",
+  requireAuth,
+  requireRole(Role.ADMIN),
+  async (req: AuthedRequest, res: Response) => {
+    const invitation = await resendInvitation(req.auth!.tenantId, String(req.params.id));
+    res.json({ invitation });
   }
 );
 
@@ -66,6 +103,13 @@ teamRouter.delete(
   requireRole(Role.ADMIN),
   async (req: AuthedRequest, res: Response) => {
     await revokeInvitation(req.auth!.tenantId, String(req.params.id));
+    await recordAudit({
+      tenantId: req.auth!.tenantId,
+      actorUserId: req.auth!.userId,
+      action: "invitation.revoked",
+      targetType: "invitation",
+      targetId: String(req.params.id),
+    });
     res.json({ message: "Invitation revoked." });
   }
 );
@@ -85,6 +129,15 @@ teamRouter.patch(
       String(req.params.id),
       req.body.role
     );
+    await recordAudit({
+      tenantId: req.auth!.tenantId,
+      actorUserId: req.auth!.userId,
+      action: "member.role_changed",
+      targetType: "user",
+      targetId: String(req.params.id),
+      targetLabel: member.email,
+      metadata: { role: req.body.role },
+    });
     res.json({ member });
   }
 );
@@ -99,6 +152,13 @@ teamRouter.delete(
       { userId: req.auth!.userId, role: req.auth!.role },
       String(req.params.id)
     );
+    await recordAudit({
+      tenantId: req.auth!.tenantId,
+      actorUserId: req.auth!.userId,
+      action: "member.removed",
+      targetType: "user",
+      targetId: String(req.params.id),
+    });
     res.json({ message: "Member removed." });
   }
 );

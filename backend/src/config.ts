@@ -108,6 +108,14 @@ const EnvSchema = z.object({
     .string()
     .optional()
     .transform((v) => (v === undefined ? true : v === "1" || v === "true")),
+  // Gate agent runs on the tenant owner's email being verified. Mirrors the
+  // BILLING_ENFORCE_QUOTAS shape but DEFAULT OFF (undefined = false) so dev,
+  // demo and existing tests stay unaffected until it is explicitly flipped on
+  // with EMAIL_VERIFICATION_ENFORCED=1 (or =true) in backend/.env.
+  EMAIL_VERIFICATION_ENFORCED: z
+    .string()
+    .optional()
+    .transform((v) => v === "1" || v === "true"),
   // --- Transactional email (Resend). Absent → DEV transport: emails are
   // logged (with their links) instead of sent, and nothing breaks. ---
   RESEND_API_KEY: z.string().optional(),
@@ -139,6 +147,11 @@ const EnvSchema = z.object({
   CORS_ORIGINS: z.string().default("http://localhost:3000"),
   UPLOADS_DIR: z.string().default(join(__dirname, "..", "data", "uploads")),
   LOG_LEVEL: z.string().default("info"),
+  // Enterprise SSO via WorkOS. Absent → SSO config is stored/previewed but the
+  // IdP handshake returns a clear "not configured" until these are provided.
+  WORKOS_API_KEY: z.string().optional(),
+  WORKOS_CLIENT_ID: z.string().optional(),
+  WORKOS_REDIRECT_URI: z.string().default("http://localhost:3001/api/auth/sso/callback"),
 });
 
 const parsed = EnvSchema.safeParse(process.env);
@@ -157,6 +170,8 @@ export const config = {
     .filter(Boolean),
   triggerDevEnabled: Boolean(parsed.data.TRIGGER_SECRET_KEY),
   billingEnabled: Boolean(parsed.data.STRIPE_SECRET_KEY),
+  // True once the WorkOS credentials are present; gates the live IdP handshake.
+  ssoProviderConfigured: Boolean(parsed.data.WORKOS_API_KEY && parsed.data.WORKOS_CLIENT_ID),
   // On-demand AP provisioning: explicit env wins, otherwise on outside production.
   activepiecesProvisionEnabled:
     parsed.data.ACTIVEPIECES_PROVISION_ENABLED !== undefined

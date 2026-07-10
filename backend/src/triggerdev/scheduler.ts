@@ -42,7 +42,8 @@ async function tick(): Promise<void> {
   const schedules = await prisma.triggerSchedule.findMany({ where: { enabled: true } });
 
   for (const schedule of schedules) {
-    if (!cronMatches(schedule.cron, now)) continue;
+    // Evaluate the cron in the schedule's own timezone (default "UTC").
+    if (!cronMatches(schedule.cron, now, schedule.timezone)) continue;
     if (schedule.lastFiredAt && schedule.lastFiredAt >= currentMinute) continue;
 
     // Give the Trigger.dev platform-cron task first shot at its own schedules

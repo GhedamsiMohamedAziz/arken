@@ -26,6 +26,9 @@ export interface PublicWorkspace {
   containerRunning: boolean | null;
   lastActiveAt: string;
   createdAt: string;
+  /** List-only additive fields (see listWorkspaces); absent on other endpoints. */
+  agentCount?: number;
+  activeRuns?: number;
 }
 
 export function toPublicWorkspace(
@@ -56,8 +59,20 @@ export async function listWorkspaces(tenantId: string): Promise<PublicWorkspace[
   const rows = await prisma.workspace.findMany({
     where: { tenantId, status: { not: WorkspaceStatus.DELETED } },
     orderBy: { createdAt: "desc" },
+    include: {
+      _count: {
+        select: {
+          agents: true,
+          runs: { where: { status: { in: [RunStatus.QUEUED, RunStatus.RUNNING] } } },
+        },
+      },
+    },
   });
-  return rows.map((ws) => toPublicWorkspace(ws));
+  return rows.map((ws) => ({
+    ...toPublicWorkspace(ws),
+    agentCount: ws._count.agents,
+    activeRuns: ws._count.runs,
+  }));
 }
 
 export async function getWorkspaceDetail(

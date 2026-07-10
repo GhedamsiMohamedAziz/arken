@@ -2,7 +2,7 @@ import { Router, Response } from "express";
 import { ApprovalStatus, Role } from "@prisma/client";
 import { z } from "zod";
 import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
-import { validateQuery } from "../middleware/error";
+import { validateBody, validateQuery } from "../middleware/error";
 import {
   approveApproval,
   countPendingApprovals,
@@ -17,7 +17,12 @@ approvalsRouter.use(requireAuth);
 
 const ListApprovalsSchema = z.object({
   status: z.enum(ApprovalStatus).optional(),
+  cursor: z.string().optional(),
   limit: z.coerce.number().int().min(1).max(200).default(100),
+});
+
+const RejectApprovalSchema = z.object({
+  reason: z.string().trim().max(1000).optional(),
 });
 
 approvalsRouter.get(
@@ -25,7 +30,7 @@ approvalsRouter.get(
   validateQuery(ListApprovalsSchema),
   async (req: AuthedRequest, res: Response) => {
     const query = res.locals.query as z.infer<typeof ListApprovalsSchema>;
-    res.json({ approvals: await listApprovals(req.auth!.tenantId, query) });
+    res.json(await listApprovals(req.auth!.tenantId, query));
   }
 );
 
@@ -50,11 +55,14 @@ approvalsRouter.post(
 approvalsRouter.post(
   "/:id/reject",
   requireRole(Role.ADMIN),
+  validateBody(RejectApprovalSchema),
   async (req: AuthedRequest, res: Response) => {
+    const body = req.body as z.infer<typeof RejectApprovalSchema>;
     const approval = await rejectApproval(
       req.auth!.tenantId,
       String(req.params.id),
-      req.auth!.userId
+      req.auth!.userId,
+      body.reason
     );
     res.json({ approval });
   }

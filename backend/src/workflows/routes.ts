@@ -10,12 +10,14 @@ import {
   getWorkflow,
   listWorkflows,
   toPublicWorkflow,
+  updateWorkflow,
 } from "./workflow.service";
 import {
   cancelExecution,
   createExecution,
   getExecution,
   listExecutions,
+  retryExecution,
 } from "./execution.service";
 
 /* ---------- /api/workspaces/:id/workflows ---------- */
@@ -66,6 +68,33 @@ workflowsRouter.get("/:id", async (req: AuthedRequest, res: Response) => {
   const wf = await getWorkflow(req.auth!.tenantId, String(req.params.id));
   res.json({ workflow: toPublicWorkflow(wf) });
 });
+
+const UpdateWorkflowSchema = z.object({
+  name: z.string().trim().min(2).max(80).optional(),
+  description: z.string().trim().max(500).optional(),
+  steps: z
+    .array(
+      z.object({
+        order: z.number().int().min(1).max(config.WORKFLOW_MAX_STEPS),
+        agentType: z.enum(AgentType),
+        inputTemplate: z.string().trim().min(1).max(20_000),
+        requiresApproval: z.boolean().optional().default(false),
+      })
+    )
+    .min(1)
+    .max(config.WORKFLOW_MAX_STEPS)
+    .optional(),
+});
+
+workflowsRouter.patch(
+  "/:id",
+  requireRole(Role.ADMIN),
+  validateBody(UpdateWorkflowSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const workflow = await updateWorkflow(req.auth!.tenantId, String(req.params.id), req.body);
+    res.json({ workflow });
+  }
+);
 
 workflowsRouter.delete("/:id", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   await deleteWorkflow(req.auth!.tenantId, String(req.params.id));
@@ -119,3 +148,12 @@ workflowExecutionsRouter.get("/:id", async (req: AuthedRequest, res: Response) =
 workflowExecutionsRouter.post("/:id/cancel", async (req: AuthedRequest, res: Response) => {
   res.json({ execution: await cancelExecution(req.auth!.tenantId, String(req.params.id)) });
 });
+
+// Retry a FAILED execution from its failed step (ADMIN+, since it spends runs).
+workflowExecutionsRouter.post(
+  "/:id/retry",
+  requireRole(Role.ADMIN),
+  async (req: AuthedRequest, res: Response) => {
+    res.json({ execution: await retryExecution(req.auth!.tenantId, String(req.params.id)) });
+  }
+);
