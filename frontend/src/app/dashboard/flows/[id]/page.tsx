@@ -143,6 +143,80 @@ function RunRow({ run }: { run: FlowRun }) {
   )
 }
 
+const TERMINAL: FlowRun['status'][] = ['SUCCEEDED', 'FAILED', 'CANCELLED']
+
+function fmtDuration(ms: number): string {
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`
+}
+
+/**
+ * Per-flow health (hardening #5): success rate, avg duration, and a run strip
+ * over the recent terminal runs — the "is this flow healthy" trust surface.
+ * Only real values from the fetched runs; nothing fabricated.
+ */
+function FlowHealth({ runs }: { runs: FlowRun[] }) {
+  const terminal = runs.filter((r) => TERMINAL.includes(r.status))
+  if (terminal.length === 0) return null
+  const ok = terminal.filter((r) => r.status === 'SUCCEEDED').length
+  const rate = ok / terminal.length
+  const durations = terminal
+    .map((r) => (r.startedAt && r.finishedAt ? new Date(r.finishedAt).getTime() - new Date(r.startedAt).getTime() : null))
+    .filter((d): d is number => d !== null && d >= 0)
+  const avgMs = durations.length ? durations.reduce((a, d) => a + d, 0) / durations.length : null
+  const tone =
+    rate >= 0.95
+      ? 'text-emerald-600 dark:text-emerald-400'
+      : rate >= 0.8
+        ? 'text-amber-600 dark:text-amber-400'
+        : 'text-destructive'
+
+  return (
+    <Card data-reveal>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-base">Health</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <div className="grid grid-cols-3 gap-3">
+          <div>
+            <p className={cn('text-xl font-semibold tabular-nums', tone)}>{Math.round(rate * 100)}%</p>
+            <p className="text-muted-foreground text-xs">Success ({ok}/{terminal.length})</p>
+          </div>
+          <div>
+            <p className="text-xl font-semibold tabular-nums">{avgMs != null ? fmtDuration(avgMs) : '—'}</p>
+            <p className="text-muted-foreground text-xs">Avg duration</p>
+          </div>
+          <div>
+            <p className="text-xl font-semibold tabular-nums">{timeAgo(runs[0].createdAt)}</p>
+            <p className="text-muted-foreground text-xs">Last run</p>
+          </div>
+        </div>
+        {/* Recent-run strip: oldest → newest, coloured by status. */}
+        <div className="flex gap-1">
+          {runs
+            .slice(0, 24)
+            .reverse()
+            .map((r) => (
+              <span
+                key={r.id}
+                title={`${r.status.toLowerCase()} · ${timeAgo(r.createdAt)}`}
+                className={cn(
+                  'h-4 flex-1 rounded-sm',
+                  r.status === 'SUCCEEDED'
+                    ? 'bg-emerald-500/70'
+                    : r.status === 'FAILED'
+                      ? 'bg-destructive/70'
+                      : r.status === 'RUNNING' || r.status === 'PENDING'
+                        ? 'bg-blue-500/50'
+                        : 'bg-muted',
+                )}
+              />
+            ))}
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
 export default function FlowDetailPage() {
   const params = useParams<{ id: string }>()
   const router = useRouter()
@@ -289,6 +363,9 @@ export default function FlowDetailPage() {
           </ol>
         </CardContent>
       </Card>
+
+      {/* Health */}
+      {runs && runs.length > 0 && <FlowHealth runs={runs} />}
 
       {/* Run history */}
       <div data-reveal className="space-y-3">
