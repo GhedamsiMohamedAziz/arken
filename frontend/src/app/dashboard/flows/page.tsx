@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useState } from 'react'
 import Link from 'next/link'
-import { ArrowRightIcon, FlowArrowIcon, StorefrontIcon } from '@phosphor-icons/react'
+import { ArrowRightIcon, FlowArrowIcon, PlusIcon, StorefrontIcon } from '@phosphor-icons/react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -49,12 +49,20 @@ function FlowsInner() {
             Native automations installed from the Marketplace — running on Arken.
           </p>
         </div>
-        <Button asChild variant="outline">
-          <Link href="/dashboard/marketplace">
-            <StorefrontIcon />
-            Browse Marketplace
-          </Link>
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button asChild variant="outline">
+            <Link href="/dashboard/marketplace">
+              <StorefrontIcon />
+              Browse Marketplace
+            </Link>
+          </Button>
+          <Button asChild>
+            <Link href="/dashboard/flows/new">
+              <PlusIcon />
+              New flow
+            </Link>
+          </Button>
+        </div>
       </div>
 
       {flows === null ? (

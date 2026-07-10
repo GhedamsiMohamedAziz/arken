@@ -1261,4 +1261,12 @@ export const marketplaceApi = {
   ): Promise<{ flow: FlowDetail }> {
     return request(`/api/marketplace/flows/${id}`, { method: 'PATCH', body: JSON.stringify(patch) })
   },
+  createFlow(input: {
+    workspaceId: string
+    name: string
+    description?: string | null
+    definition: FlowDefinition
+  }): Promise<{ flow: InstalledFlow }> {
+    return request('/api/marketplace/flows', { method: 'POST', body: JSON.stringify(input) })
+  },
 }

@@ -189,6 +189,28 @@ function assertValidDefinition(def: FlowDefinition): void {
   walk(def.steps, true);
 }
 
+/** Build a brand-new flow from scratch (not from a template). */
+export async function createFlow(
+  tenantId: string,
+  input: { workspaceId: string; name: string; description?: string | null; definition: FlowDefinition }
+) {
+  const ws = await prisma.workspace.findFirst({
+    where: { id: input.workspaceId, tenantId },
+    select: { id: true },
+  });
+  if (!ws) throw notFound();
+  assertValidDefinition(input.definition);
+  return prisma.flow.create({
+    data: {
+      tenantId,
+      workspaceId: input.workspaceId,
+      name: input.name,
+      description: input.description ?? null,
+      definition: input.definition as unknown as Prisma.InputJsonValue,
+    },
+  });
+}
+
 /** Edit an installed flow's name/description/definition. */
 export async function updateFlow(
   tenantId: string,

@@ -5,6 +5,7 @@ import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
 import { validateBody } from "../middleware/error";
 import { getWorkspace } from "../services/workspace.service";
 import {
+  createFlow,
   deleteFlow,
   getFlow,
   getTemplate,
@@ -68,6 +69,28 @@ marketplaceRouter.get("/flows", async (req: AuthedRequest, res: Response) => {
   const workspaceId = typeof req.query.workspaceId === "string" ? req.query.workspaceId : undefined;
   res.json({ flows: await listFlows(req.auth!.tenantId, workspaceId) });
 });
+
+const CreateFlowSchema = z.object({
+  workspaceId: z.string().min(1),
+  name: z.string().min(1).max(120),
+  description: z.string().max(2000).nullable().optional(),
+  definition: z.unknown(), // validated in the service against the engine
+});
+
+marketplaceRouter.post(
+  "/flows",
+  requireRole(Role.ADMIN),
+  validateBody(CreateFlowSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const flow = await createFlow(req.auth!.tenantId, {
+      workspaceId: req.body.workspaceId,
+      name: req.body.name,
+      description: req.body.description,
+      definition: req.body.definition as FlowDefinition,
+    });
+    res.status(201).json({ flow });
+  },
+);
 
 marketplaceRouter.get("/flows/:id", async (req: AuthedRequest, res: Response) => {
   res.json({ flow: await getFlow(req.auth!.tenantId, String(req.params.id)) });
