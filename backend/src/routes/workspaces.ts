@@ -105,6 +105,8 @@ const CreateRunSchema = z.object({
   agentId: z.string().min(1),
   input: z.string().trim().min(1).max(100_000),
   timeoutMs: z.number().int().positive().optional(),
+  // Task-scoped agent-loop budget (only tightens the plan cap).
+  maxRounds: z.number().int().min(1).max(100).optional(),
   rerunOfRunId: z.string().min(1).optional(),
 });
 
@@ -118,6 +120,7 @@ workspacesRouter.post(
       agentId: req.body.agentId,
       input: req.body.input,
       timeoutMs: req.body.timeoutMs,
+      maxRounds: req.body.maxRounds,
       rerunOfRunId: req.body.rerunOfRunId,
       idempotencyKey: typeof idempotencyKey === "string" ? idempotencyKey : undefined,
     });

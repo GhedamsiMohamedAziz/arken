@@ -27,6 +27,17 @@ const DEFAULT_LIMITS: RuntimeLimits = {
   maxChildRuns: config.MAX_CHILD_RUNS_PER_RUN,
 };
 
+/**
+ * Task-scoped budget (flagship-hardening): a caller (e.g. a scheduled digest
+ * flow) can request a TIGHTER round budget than its plan so an agent can't loop
+ * to the plan cap and burn time/cost. The override only ever tightens — it's
+ * clamped to [1, planMax], and ignored when absent.
+ */
+export function clampMaxRounds(planMax: number, override: number | null | undefined): number {
+  if (override === null || override === undefined || !Number.isFinite(override)) return planMax;
+  return Math.max(1, Math.min(planMax, Math.floor(override)));
+}
+
 export async function runtimeLimitsFor(tenantId: string): Promise<RuntimeLimits> {
   if (!config.BILLING_ENFORCE_QUOTAS) return DEFAULT_LIMITS;
   const sub = await prisma.subscription.findUnique({

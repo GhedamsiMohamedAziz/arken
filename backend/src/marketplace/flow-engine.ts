@@ -74,13 +74,13 @@ export interface FlowContext {
 export interface FlowEngineDeps {
   fetch?: typeof fetch;
   /** Runs an Arken agent for `agent` steps and unimplemented pieces. */
-  runAgent?: (input: { agentId?: string; task: string; ctx: FlowContext }) => Promise<unknown>;
+  runAgent?: (input: { agentId?: string; task: string; maxRounds?: number; ctx: FlowContext }) => Promise<unknown>;
   log?: (message: string) => void;
 }
 
 interface ResolvedDeps {
   fetch: typeof fetch;
-  runAgent: (input: { agentId?: string; task: string; ctx: FlowContext }) => Promise<unknown>;
+  runAgent: (input: { agentId?: string; task: string; maxRounds?: number; ctx: FlowContext }) => Promise<unknown>;
   log: (message: string) => void;
 }
 
@@ -369,6 +369,9 @@ const PIECES: Record<string, PieceHandler> = {
     const output = await deps.runAgent({
       agentId: inputs.agentId as string | undefined,
       task: String(inputs.task ?? ""),
+      // Task-scoped budget: a flow's agent step can cap its agent-loop rounds
+      // (e.g. a scheduled digest that should finish fast).
+      maxRounds: typeof inputs.maxRounds === "number" ? inputs.maxRounds : undefined,
       ctx,
     });
     return { output };

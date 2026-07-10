@@ -74,6 +74,8 @@ export async function createRun(
     agentId: string;
     input: string;
     timeoutMs?: number;
+    /** Task-scoped agent-loop budget — only ever tightens the plan cap. */
+    maxRounds?: number;
     idempotencyKey?: string;
     rerunOfRunId?: string;
   }
@@ -155,7 +157,7 @@ export async function createRun(
   // metered for compute in the runner, not counted against the run quota).
   await recordUsage({ tenantId, meter: MeterKind.RUNS, quantity: 1, idempotencyKey: `run:${run.id}` });
 
-  enqueueRun(run.id, tenantId, timeoutMs);
+  enqueueRun(run.id, tenantId, timeoutMs, input.maxRounds);
   return { run: toPublicRun(run), replayed: false };
 }
 

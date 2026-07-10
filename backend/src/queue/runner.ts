@@ -13,7 +13,7 @@ import {
   stopContainer,
 } from "../lib/docker";
 import { bullConnection, closeRedis, NODE_ID, publisher, subscriber } from "./redis";
-import { runtimeLimitsFor } from "./limits";
+import { clampMaxRounds, runtimeLimitsFor } from "./limits";
 import { mintRunToken, revokeRunToken } from "../llm/tokens";
 import { ensureWorkspaceRunning, stopWorkspaceIfIdle, touchWorkspace } from "../services/workspace.service";
 import { emit, finishRunEvents, pruneOldEvents, shutdownEvents } from "../events/event.service";
@@ -183,7 +183,7 @@ const TENANT_ACTIVE_PREFIX = "arken:tenant-active:";
 const TENANT_RETRY_DELAY_MS = 2_000;
 
 type RunsJobData =
-  | { kind: "run"; runId: string; tenantId: string; timeoutMs: number }
+  | { kind: "run"; runId: string; tenantId: string; timeoutMs: number; maxRounds?: number }
   | { kind: "work"; label: string; tenantId: string; workId: string };
 
 const JOB_OPTS = {
@@ -277,7 +277,7 @@ async function processJob(job: Job<RunsJobData>, token?: string): Promise<void> 
   }
   try {
     if (job.data.kind === "run") {
-      await execute(job.data.runId, job.data.timeoutMs);
+      await execute(job.data.runId, job.data.timeoutMs, job.data.maxRounds);
     } else {
       const work = pendingWork.get(job.data.workId);
       if (work) {
@@ -350,7 +350,7 @@ function parseResult(stdout: string): AgentResult | null {
 
 const STDERR_TAIL = 8 * 1024;
 
-async function execute(runId: string, timeoutMs: number): Promise<void> {
+async function execute(runId: string, timeoutMs: number, maxRoundsOverride?: number): Promise<void> {
   const run = await prisma.run.findUnique({
     where: { id: runId },
     include: { agent: true },
@@ -421,6 +421,8 @@ async function execute(runId: string, timeoutMs: number): Promise<void> {
     // Plan-based runtime limits (B4) — run-task reads them from the task JSON
     // instead of its hardcoded MAX_ROUNDS / COMMAND_TIMEOUT_MS constants.
     const limits = await runtimeLimitsFor(run.tenantId);
+    // Task-scoped budget: a per-run override can only TIGHTEN the plan cap.
+    const effectiveMaxRounds = clampMaxRounds(limits.maxRounds, maxRoundsOverride);
     const task = JSON.stringify({
       runId,
       agent: {
@@ -431,7 +433,7 @@ async function execute(runId: string, timeoutMs: number): Promise<void> {
       task: run.input,
       timeoutMs,
       limits: {
-        maxRounds: limits.maxRounds,
+        maxRounds: effectiveMaxRounds,
         commandTimeoutMs: limits.commandTimeoutMs,
       },
       llm: { baseUrl: gatewayUrl, token },
@@ -585,11 +587,16 @@ export function enqueueWork(tenantId: string, label: string, work: () => Promise
     });
 }
 
-export function enqueueRun(runId: string, tenantId: string, timeoutMs: number): void {
+export function enqueueRun(
+  runId: string,
+  tenantId: string,
+  timeoutMs: number,
+  maxRounds?: number
+): void {
   queue()
     .add(
       `run:${runId}`,
-      { kind: "run", runId, tenantId, timeoutMs },
+      { kind: "run", runId, tenantId, timeoutMs, maxRounds },
       { ...JOB_OPTS, jobId: runJobId(runId) }
     )
     .catch((err) => logger.error({ err, tenantId, runId }, "failed to enqueue run"));

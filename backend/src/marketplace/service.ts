@@ -258,7 +258,12 @@ export async function updateFlow(
  * still complete.
  */
 function makeRunAgent(tenantId: string, workspaceId: string) {
-  return async (input: { agentId?: string; task: string; ctx: FlowContext }): Promise<unknown> => {
+  return async (input: {
+    agentId?: string;
+    task: string;
+    maxRounds?: number;
+    ctx: FlowContext;
+  }): Promise<unknown> => {
     try {
       let agentId = input.agentId;
       if (!agentId) {
@@ -266,7 +271,12 @@ function makeRunAgent(tenantId: string, workspaceId: string) {
         agentId = agent?.id;
       }
       if (!agentId) return { dispatched: false, reason: "no agent available in this workspace" };
-      const { run } = await createRun(tenantId, { workspaceId, agentId, input: input.task });
+      const { run } = await createRun(tenantId, {
+        workspaceId,
+        agentId,
+        input: input.task,
+        maxRounds: input.maxRounds,
+      });
       return { dispatched: true, runId: run.id, agentId };
     } catch (err) {
       logger.warn({ err }, "flow agent bridge failed to dispatch a run");
