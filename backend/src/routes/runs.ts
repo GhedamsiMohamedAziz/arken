@@ -1,9 +1,10 @@
 import { Router, Response } from "express";
-import { RunStatus } from "@prisma/client";
+import { RunStatus, Role } from "@prisma/client";
 import { z } from "zod";
-import { AuthedRequest, requireAuth } from "../middleware/auth";
+import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
 import { validateQuery } from "../middleware/error";
 import { cancelRun, getRun, listRuns } from "../services/run.service";
+import { getShareToken, mintShareToken, revokeShareToken } from "../services/share.service";
 import { subscribeRunLogs } from "../queue/runner";
 import { lastRunEvents, listRunEvents, type PublicEvent } from "../events/event.service";
 import { subscribe as subscribeEvents, type BusEvent } from "../events/event.bus";
@@ -30,6 +31,25 @@ runsRouter.get("/:id", async (req: AuthedRequest, res: Response) => {
 
 runsRouter.post("/:id/cancel", async (req: AuthedRequest, res: Response) => {
   res.json({ run: await cancelRun(req.auth!.tenantId, String(req.params.id)) });
+});
+
+/* ---------- Public replay share link (D2) ---------- */
+
+// Any member can see whether a run is shared (to render the current state).
+runsRouter.get("/:id/share", async (req: AuthedRequest, res: Response) => {
+  const token = await getShareToken(req.auth!.tenantId, String(req.params.id));
+  res.json({ token });
+});
+
+// Minting / revoking a public link is an ADMIN+ action.
+runsRouter.post("/:id/share", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
+  const token = await mintShareToken(req.auth!.tenantId, String(req.params.id));
+  res.status(201).json({ token });
+});
+
+runsRouter.delete("/:id/share", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
+  await revokeShareToken(req.auth!.tenantId, String(req.params.id));
+  res.json({ message: "Share link revoked." });
 });
 
 /* ---------- Structured events (§2.4) ---------- */

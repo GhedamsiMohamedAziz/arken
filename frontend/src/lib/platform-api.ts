@@ -363,6 +363,24 @@ export interface TraceNode {
   }>
 }
 
+/** Scrubbed, auth-free replay for a public share link. */
+export interface PublicReplay {
+  run: {
+    agentName: string
+    agentType: string
+    kind: string
+    status: RunStatus
+    depth: number
+    stepOrder: number | null
+    createdAt: string
+    startedAt: string | null
+    finishedAt: string | null
+  }
+  events: RunEvent[]
+  children: PublicReplay[]
+  costs: TraceNode['costs']
+}
+
 export const phase2Api = {
   listRunEvents(
     runId: string,
@@ -375,6 +393,21 @@ export const phase2Api = {
   },
   getRunTrace(runId: string): Promise<TraceNode> {
     return request(`/api/runs/${runId}/trace`)
+  },
+
+  /* ---------- Public replay share links (D2) ---------- */
+  getRunShareToken(runId: string): Promise<{ token: string | null }> {
+    return request(`/api/runs/${runId}/share`)
+  },
+  mintRunShare(runId: string): Promise<{ token: string }> {
+    return request(`/api/runs/${runId}/share`, { method: 'POST' })
+  },
+  revokeRunShare(runId: string): Promise<{ message: string }> {
+    return request(`/api/runs/${runId}/share`, { method: 'DELETE' })
+  },
+  /** Auth-free — resolves a public share token to its scrubbed replay. */
+  getPublicReplay(token: string): Promise<{ replay: PublicReplay }> {
+    return request(`/api/public/replay/${token}`)
   },
 
   createWorkflow(

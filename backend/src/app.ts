@@ -31,6 +31,7 @@ import { adminRouter } from "./admin/routes";
 import { marketplaceRouter } from "./marketplace/routes";
 import { orgRouter } from "./routes/org";
 import { searchRouter } from "./routes/search";
+import { publicRouter } from "./routes/public";
 import { billingRouter, stripeWebhookHandler } from "./billing/routes";
 import { prisma } from "./prisma";
 import { pingDocker } from "./lib/docker";
@@ -124,6 +125,8 @@ export function createApp(): Express {
   app.use("/api/marketplace", marketplaceRouter);
   app.use("/api/org", orgRouter);
   app.use("/api/search", searchRouter);
+  // Auth-free: token-gated public run replay (share links). No requireAuth.
+  app.use("/api/public", publicRouter);
 
   app.use((_req, res) => {
     res.status(404).json({ error: { code: "NOT_FOUND", message: "Route not found." } });

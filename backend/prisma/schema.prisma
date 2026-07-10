@@ -332,6 +332,8 @@ model Run {
   depth               Int       @default(0)
   // Lineage: the run this one was launched from via "Rerun" (null for originals).
   rerunOfRunId        String?
+  // Public read-only replay: unguessable token minted on demand, null when unshared.
+  shareToken          String?   @unique
   startedAt           DateTime?
   finishedAt          DateTime?
   createdAt           DateTime  @default(now())
