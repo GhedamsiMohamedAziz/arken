@@ -218,14 +218,27 @@ function renderCapabilities(caps: Capability[]): string {
   // Detailed playbook for the Activepieces engine — the standard flow + the exact
   // arg names (the model kept guessing `query` instead of `forIntent`).
   const hasAp = caps.some((c) => c.server === "activepieces" && c.available);
+  // Dedicated native app servers (github/slack/google) expose direct, one-call
+  // tools — far cheaper than the Activepieces discovery dance. Prefer them.
+  const nativeApps = caps.filter(
+    (c) => c.available && ["github", "slack", "google"].includes(c.server)
+  );
   const playbook = hasAp
     ? [
         "",
-        "HOW TO USE Activepieces (the 700+ app engine — GitHub, Slack, Gmail, Notion, Stripe, …):",
+        ...(nativeApps.length > 0
+          ? [
+              `PREFER the dedicated ${nativeApps
+                .map((c) => c.label)
+                .join(" / ")} tool(s) listed above over Activepieces for those apps: one direct call, no discovery steps, much cheaper. Use Activepieces ONLY for apps that have no dedicated server here.`,
+              "",
+            ]
+          : []),
+        "HOW TO USE Activepieces (for apps with no dedicated server — Gmail, Notion, Stripe, …):",
         '  1. ap_list_connections FIRST → note the connected app\'s externalId (e.g. "arken_github"). If the app you need is NOT in the list, it is not connected: say so plainly, do not fake a result.',
         '  2. ap_research_pieces{forIntent:"<plain-English goal>"} to find the piece (pass forIntent, NOT `query`); then ap_get_piece_props{pieceName:"@activepieces/piece-github", type:"action", actionOrTriggerName:"create_issue"} for its exact inputs (all three args required).',
         '  3. ap_run_action{pieceName, actionName, connectionExternalId:"<externalId from step 1>", input:{…}}. connectionExternalId is REQUIRED for any app needing auth — WITHOUT it the action runs UNAUTHENTICATED and silently returns nothing (a common failure). Same for dropdowns: ap_resolve_property_options needs auth:"<externalId>".',
-        "  Piece names look like \"@activepieces/piece-<app>\" (e.g. @activepieces/piece-github). GitHub/Slack/etc. all go through Activepieces — there is no separate GitHub/Slack tool.",
+        '  Piece names look like "@activepieces/piece-<app>" (e.g. @activepieces/piece-github). Only reach for Activepieces when no dedicated server above covers the app.',
       ]
     : [];
 
