@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { runFlow, interpolate, type FlowDefinition, type FlowContext } from "./flow-engine";
+import { runFlow, interpolate, nonNativePieces, isStepNative, type FlowDefinition, type FlowContext } from "./flow-engine";
 
 describe("interpolate", () => {
   const ctx: FlowContext = {
@@ -268,6 +268,45 @@ describe("runFlow — loop", () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining("exceeds cap 1000"));
   });
 });
+
+describe("nonNativePieces — AP decommission readiness", () => {
+  it("counts native pieces, structural steps, and native app actions as native", () => {
+    expect(isStepNative({ id: 'a', piece: 'http', inputs: {} })).toBe(true)
+    expect(isStepNative({ id: 'b', piece: 'transform', inputs: {} })).toBe(true)
+    expect(isStepNative({ id: 'c', piece: 'branch', inputs: {} })).toBe(true)
+    expect(isStepNative({ id: 'd', piece: 'github', action: 'list_repos', inputs: {} })).toBe(true)
+    // A long-tail AP app with no native handler is NOT native.
+    expect(isStepNative({ id: 'e', piece: 'notion', action: 'create_page', inputs: {} })).toBe(false)
+  })
+
+  it("finds no blockers for a fully-native flow (safe to run without AP)", () => {
+    const def: FlowDefinition = {
+      trigger: { type: 'webhook' },
+      steps: [
+        { id: 's1', piece: 'http', inputs: { url: 'https://api.github.com/user/repos', connection: 'github' } },
+        { id: 's2', piece: 'github', action: 'create_issue', inputs: {} },
+      ],
+    }
+    expect(nonNativePieces(def)).toEqual([])
+  })
+
+  it("reports long-tail AP pieces (incl. nested in branch/loop) as blockers", () => {
+    const def: FlowDefinition = {
+      trigger: { type: 'webhook' },
+      steps: [
+        { id: 's1', piece: 'http', inputs: {} },
+        {
+          id: 's2', piece: 'branch', inputs: {},
+          branches: {
+            whenTrue: [{ id: 't', piece: 'notion', action: 'create_page', inputs: {} }],
+            whenFalse: [{ id: 'f', piece: 'loop', inputs: {}, loop: [{ id: 'l', piece: 'airtable', action: 'insert', inputs: {} }] }],
+          },
+        },
+      ],
+    }
+    expect(nonNativePieces(def)).toEqual(['airtable.insert', 'notion.create_page'])
+  })
+})
 
 describe("runFlow — native named app actions (no agent bridge, no AP)", () => {
   it("routes a github action to the native app runner with the step inputs", async () => {

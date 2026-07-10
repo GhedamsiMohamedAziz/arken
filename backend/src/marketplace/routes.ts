@@ -5,6 +5,7 @@ import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
 import { validateBody } from "../middleware/error";
 import { getWorkspace } from "../services/workspace.service";
 import {
+  analyzeApDependence,
   createFlow,
   deleteFlow,
   getFlow,
@@ -64,6 +65,16 @@ marketplaceRouter.post(
 );
 
 /* ---------- installed flows ---------- */
+
+// Activepieces decommission-readiness: which enabled flows still need an AP-only
+// piece. ready=true means the tenant's per-tenant AP container can be shut down.
+marketplaceRouter.get(
+  "/ap-dependence",
+  requireRole(Role.ADMIN),
+  async (req: AuthedRequest, res: Response) => {
+    res.json(await analyzeApDependence(req.auth!.tenantId));
+  }
+);
 
 marketplaceRouter.get("/flows", async (req: AuthedRequest, res: Response) => {
   const workspaceId = typeof req.query.workspaceId === "string" ? req.query.workspaceId : undefined;

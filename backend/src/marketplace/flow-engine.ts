@@ -391,6 +391,37 @@ export function hasNativePiece(step: FlowStep): boolean {
   return Boolean(PIECES[step.piece] ?? (step.action ? PIECES[step.action] : undefined));
 }
 
+/**
+ * True when the engine runs this step WITHOUT the agent bridge / Activepieces:
+ * a native piece, a structural branch/loop, or a named action on a natively-
+ * supported app (github/slack/google). Used to measure a tenant's remaining AP
+ * dependence before decommissioning its per-tenant AP container.
+ */
+export function isStepNative(step: FlowStep): boolean {
+  if (step.piece === "branch" || step.piece === "loop") return true;
+  if (hasNativePiece(step)) return true;
+  return NATIVE_APP_PROVIDERS.has(step.piece) && Boolean(step.action);
+}
+
+/**
+ * The de-duplicated non-native piece slugs in a flow definition (recursing into
+ * branch/loop bodies) — i.e. the steps that still fall to the agent bridge / AP.
+ * Empty means the whole flow runs natively (safe to run without AP).
+ */
+export function nonNativePieces(def: FlowDefinition): string[] {
+  const found = new Set<string>();
+  const walk = (steps: FlowStep[] = []): void => {
+    for (const s of steps) {
+      if (!isStepNative(s)) found.add(s.action ? `${s.piece}.${s.action}` : s.piece);
+      walk(s.branches?.whenTrue);
+      walk(s.branches?.whenFalse);
+      walk(s.loop);
+    }
+  };
+  walk(def.steps);
+  return [...found].sort();
+}
+
 function describeUnimplementedStep(step: FlowStep, inputs: Record<string, unknown>): string {
   const label = step.action ? `${step.piece}.${step.action}` : step.piece;
   return (

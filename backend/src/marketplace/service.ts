@@ -6,7 +6,7 @@ import { HttpError, notFound } from "../middleware/error";
 import { createRun } from "../services/run.service";
 import { notifyWorkspaceOwner } from "../services/notification.service";
 import { resolveWorkspaceConnectionToken, runWorkspaceAppAction } from "../mcp/mcp.service";
-import { runFlow, type FlowContext, type FlowDefinition, type FlowStep } from "./flow-engine";
+import { runFlow, nonNativePieces, type FlowContext, type FlowDefinition, type FlowStep } from "./flow-engine";
 
 /* ---------- catalog reads ---------- */
 
@@ -259,6 +259,33 @@ export async function updateFlow(
  * output (a documented v1 semantic). Failures degrade softly so native steps
  * still complete.
  */
+/**
+ * Decommission-readiness for a tenant's Activepieces container: scans the
+ * tenant's ENABLED flows and returns the piece slugs that still can't run
+ * natively (they fall to the agent bridge / AP). `ready` (no blockers) means the
+ * tenant's flows all run on the native engine, so its per-tenant AP container
+ * can be safely stopped. Read-only.
+ */
+export async function analyzeApDependence(tenantId: string): Promise<{
+  ready: boolean;
+  flowsScanned: number;
+  blockingPieces: string[];
+}> {
+  const flows = await prisma.flow.findMany({
+    where: { tenantId, enabled: true },
+    select: { definition: true },
+  });
+  const blockers = new Set<string>();
+  for (const f of flows) {
+    for (const p of nonNativePieces(f.definition as unknown as FlowDefinition)) blockers.add(p);
+  }
+  return {
+    ready: blockers.size === 0,
+    flowsScanned: flows.length,
+    blockingPieces: [...blockers].sort(),
+  };
+}
+
 function makeRunAgent(tenantId: string, workspaceId: string) {
   return async (input: {
     agentId?: string;
