@@ -3,7 +3,13 @@ import { mkdirSync } from "fs";
 import multer from "multer";
 import { z } from "zod";
 import { config } from "../config";
-import { AuthedRequest, requireAuth, signToken } from "../middleware/auth";
+import {
+  AuthedRequest,
+  clearSessionCookie,
+  requireAuth,
+  setSessionCookie,
+  signToken,
+} from "../middleware/auth";
 import { validateBody } from "../middleware/error";
 import {
   changePassword,
@@ -13,12 +19,16 @@ import {
   getUser,
   loginUser,
   registerUser,
+  resendVerification,
   resetPassword,
   setUserImage,
   toPublicUser,
   updatePreferences,
   updateProfile,
+  verifyEmail,
+  verifyEmailChange,
 } from "../services/user.service";
+import { buildSsoAuthorization, lookupSsoByEmail } from "../services/sso.service";
 
 export const authRouter = Router();
 
@@ -31,7 +41,11 @@ const RegisterSchema = z.object({
 
 authRouter.post("/register", validateBody(RegisterSchema), async (req, res) => {
   const user = await registerUser(req.body);
-  res.status(201).json({ token: signToken(user), user: toPublicUser(user) });
+  const token = signToken(user);
+  setSessionCookie(res, token);
+  // Token is still returned for backward compatibility (legacy/API clients);
+  // browser sessions ride the httpOnly cookie set above.
+  res.status(201).json({ token, user: toPublicUser(user) });
 });
 
 const LoginSchema = z.object({
@@ -41,7 +55,49 @@ const LoginSchema = z.object({
 
 authRouter.post("/login", validateBody(LoginSchema), async (req, res) => {
   const user = await loginUser(req.body.email, req.body.password);
-  res.json({ token: signToken(user), user: toPublicUser(user) });
+  const token = signToken(user);
+  setSessionCookie(res, token);
+  res.json({ token, user: toPublicUser(user) });
+});
+
+// Clears the session cookie. Idempotent and safe without a valid session, so
+// signing out always succeeds even if the token already expired.
+authRouter.post("/logout", (_req, res) => {
+  clearSessionCookie(res);
+  res.json({ message: "Signed out." });
+});
+
+/* ---------- SSO sign-in (Enterprise, via WorkOS) ---------- */
+
+// Public probe: does this email's domain use SSO? Drives the login UX.
+authRouter.get("/sso/lookup", async (req, res) => {
+  const email = typeof req.query.email === "string" ? req.query.email : "";
+  res.json(await lookupSsoByEmail(email));
+});
+
+// Redirects to the org's IdP (via WorkOS), or 503 with a clear reason when the
+// domain has no enabled SSO or the WorkOS provider isn't configured yet.
+authRouter.get("/sso/authorize", async (req, res) => {
+  const domain = typeof req.query.domain === "string" ? req.query.domain : "";
+  const auth = await buildSsoAuthorization(domain);
+  if (!auth.ok) {
+    res.status(503).json({ error: { code: "SSO_UNAVAILABLE", message: auth.reason } });
+    return;
+  }
+  res.redirect(auth.url!);
+});
+
+// IdP callback. With WorkOS credentials the code is exchanged for the user
+// profile, the user is found/provisioned, a session cookie is set, and we land
+// on /dashboard — that exchange is the one step that requires live WorkOS creds
+// (+ the WorkOS SDK). Until then we return to the login page with a clear note.
+authRouter.get("/sso/callback", (req, res) => {
+  const base = config.corsOrigins[0] ?? "http://localhost:3000";
+  const note = config.ssoProviderConfigured
+    ? "SSO sign-in completion requires the WorkOS integration step."
+    : "SSO is not configured yet.";
+  const error = typeof req.query.error === "string" ? req.query.error : note;
+  res.redirect(`${base}/login?sso_error=${encodeURIComponent(error)}`);
 });
 
 const ForgotSchema = z.object({ email: z.string().trim().email() });
@@ -66,6 +122,33 @@ authRouter.post("/reset-password", validateBody(ResetSchema), async (req, res) =
   await resetPassword(req.body.token, req.body.password);
   res.json({ message: "Password updated. You can now sign in." });
 });
+
+const VerifyTokenSchema = z.object({ token: z.string().min(1) });
+
+// Signup verification — public (the user isn't necessarily signed in when they
+// click the link). Returns the updated public user.
+authRouter.post("/verify-email", validateBody(VerifyTokenSchema), async (req, res) => {
+  const user = await verifyEmail(req.body.token);
+  res.json({ user: toPublicUser(user) });
+});
+
+// Email-change confirmation — public. Applies the pending address and returns
+// the updated public user.
+authRouter.post("/verify-email-change", validateBody(VerifyTokenSchema), async (req, res) => {
+  const user = await verifyEmailChange(req.body.token);
+  res.json({ user: toPublicUser(user) });
+});
+
+// Re-send a signup verification link for the signed-in user. Neutral response
+// so it reveals nothing when the account is already verified.
+authRouter.post(
+  "/resend-verification",
+  requireAuth,
+  async (req: AuthedRequest, res: Response) => {
+    await resendVerification(req.auth!.userId, req.auth!.tenantId);
+    res.json({ message: "If your email is unverified, a new verification link has been sent." });
+  }
+);
 
 authRouter.get("/me", requireAuth, async (req: AuthedRequest, res: Response) => {
   const user = await getUser(req.auth!.userId, req.auth!.tenantId);
@@ -127,6 +210,7 @@ authRouter.post(
 
 authRouter.delete("/me", requireAuth, async (req: AuthedRequest, res: Response) => {
   await deleteAccount(req.auth!.userId, req.auth!.tenantId);
+  clearSessionCookie(res);
   res.json({ message: "Account deleted." });
 });
 

@@ -1,9 +1,9 @@
 'use client'
 
 import {
+  ArrowDownIcon,
   BookOpenIcon,
   CaretDownIcon,
-  ChatCircleTextIcon,
   EnvelopeSimpleIcon,
   LifebuoyIcon,
 } from '@phosphor-icons/react'
@@ -11,10 +11,13 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Reveal } from '@/components/reveal'
 
+// Single place to swap once a support@ alias exists on the product domain.
+const SUPPORT_EMAIL = 'aziz@heal.dev'
+
 const FAQS = [
   {
     q: 'How do I invite my team?',
-    a: 'Team management is coming soon. Once available, you will find it under the Team page in the sidebar, where you can invite members by email and manage their roles.',
+    a: 'Open Team in the sidebar, then invite members by email and assign each one a role. Pending invitations stay listed there until they are accepted.',
   },
   {
     q: 'How do I change my password?',
@@ -26,7 +29,7 @@ const FAQS = [
   },
   {
     q: 'Where is my data stored?',
-    a: 'In PostgreSQL (Docker volume on this machine) for accounts, runs, events and costs; workspace files live in one Docker volume per workspace. Nothing leaves your infrastructure except the LLM API calls.',
+    a: 'Your account details, agent runs, activity history and usage records are stored securely on Arken. Each workspace keeps its own files, and your information stays private — only the requests needed to reach the AI models leave the platform.',
   },
 ]
 
@@ -40,7 +43,7 @@ export default function HelpPage() {
         </p>
       </div>
 
-      <div data-reveal className="grid gap-4 sm:grid-cols-2">
+      <div data-reveal className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <Card className="transition-shadow hover:shadow-md">
           <CardContent className="flex flex-col items-start gap-2">
             <div className="bg-primary/10 text-primary flex size-10 items-center justify-center rounded-xl">
@@ -48,12 +51,12 @@ export default function HelpPage() {
             </div>
             <h2 className="font-semibold">Contact</h2>
             <p className="text-muted-foreground text-sm">
-              Reach out to the platform administrator.
+              Reach out to our team.
             </p>
             <Button variant="outline" size="sm" className="mt-2" asChild>
-              <a href="mailto:aziz@heal.dev">
-                <ChatCircleTextIcon />
-                aziz@heal.dev
+              <a href={`mailto:${SUPPORT_EMAIL}?subject=${encodeURIComponent('Arken support')}`}>
+                <EnvelopeSimpleIcon />
+                Contact support
               </a>
             </Button>
           </CardContent>
@@ -66,14 +69,20 @@ export default function HelpPage() {
             </div>
             <h2 className="font-semibold">Documentation</h2>
             <p className="text-muted-foreground text-sm">
-              The README and the architecture guide (PLATFORM.md) live in the
-              project repository, next to the backend and frontend code.
+              Find answers to common questions in the FAQ below, covering your
+              team, workspaces, agents and account settings.
             </p>
+            <Button variant="outline" size="sm" className="mt-2" asChild>
+              <a href="#faq">
+                <ArrowDownIcon />
+                Browse the FAQ
+              </a>
+            </Button>
           </CardContent>
         </Card>
       </div>
 
-      <Card data-reveal>
+      <Card data-reveal id="faq" className="scroll-mt-6">
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
             <LifebuoyIcon className="text-primary size-5" />

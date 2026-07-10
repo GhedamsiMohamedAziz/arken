@@ -1,17 +1,22 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { useParams, useRouter } from 'next/navigation'
 import {
+  ArrowCounterClockwiseIcon,
   ArrowLeftIcon,
+  ArrowRightIcon,
+  ArrowsClockwiseIcon,
   CaretDownIcon,
   CheckCircleIcon,
   CircleIcon,
   CircleNotchIcon,
   ProhibitIcon,
+  WarningCircleIcon,
   XCircleIcon,
 } from '@phosphor-icons/react'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -44,6 +49,10 @@ export default function ExecutionDetailPage() {
   const [error, setError] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<Set<number>>(new Set())
   const [cancelling, setCancelling] = useState(false)
+  const [rerunning, setRerunning] = useState(false)
+  const [retrying, setRetrying] = useState(false)
+  // Steps the user explicitly toggled — auto-expand never overrides them.
+  const userTouched = useRef<Set<number>>(new Set())
 
   const load = useCallback(async () => {
     try {
@@ -55,15 +64,47 @@ export default function ExecutionDetailPage() {
     }
   }, [executionId])
 
+  // load is reused by the polling effect below, so it stays as-is; this
+  // effect inlines the initial fetch instead of calling the useCallback.
   useEffect(() => {
-    load()
-  }, [load])
+    let active = true
+    phase2Api
+      .getExecution(executionId)
+      .then(({ execution }) => {
+        if (!active) return
+        setExecution(execution)
+        setError(null)
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Unable to load execution.')
+      })
+    return () => {
+      active = false
+    }
+  }, [executionId])
 
   useEffect(() => {
     if (!execution || !ACTIVE.has(execution.status)) return
     const timer = setInterval(load, 2_000)
     return () => clearInterval(timer)
   }, [execution, load])
+
+  // Auto-expand the steps that need attention (running or failed) so live
+  // progress is visible without a click — unless the user collapsed them.
+  useEffect(() => {
+    if (!execution?.steps) return
+    const attention = execution.steps
+      .filter((s) => ['RUNNING', 'QUEUED', 'FAILED', 'TIMEOUT'].includes(s.status))
+      .map((s) => s.stepOrder)
+      .filter((order) => !userTouched.current.has(order))
+    if (attention.length === 0) return
+    setExpanded((prev) => {
+      if (attention.every((o) => prev.has(o))) return prev
+      const next = new Set(prev)
+      attention.forEach((o) => next.add(o))
+      return next
+    })
+  }, [execution])
 
   async function handleCancel() {
     setCancelling(true)
@@ -74,6 +115,36 @@ export default function ExecutionDetailPage() {
       setError(err instanceof Error ? err.message : 'Unable to cancel.')
     } finally {
       setCancelling(false)
+    }
+  }
+
+  /** Re-run the SAME execution from its failed step (completed steps are kept). */
+  async function handleRetry() {
+    setRetrying(true)
+    setError(null)
+    try {
+      const { execution: updated } = await phase2Api.retryExecution(executionId)
+      setExecution(updated) // now PENDING → the poll effect resumes live updates
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to retry.')
+    } finally {
+      setRetrying(false)
+    }
+  }
+
+  /** Start a fresh execution of the same workflow with the same input. */
+  async function handleRunAgain() {
+    if (!execution) return
+    setRerunning(true)
+    try {
+      const { executionId: newId } = await phase2Api.createExecution(
+        execution.workflowId,
+        execution.input,
+      )
+      router.push(`/dashboard/workflows/executions/${newId}`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to run again.')
+      setRerunning(false)
     }
   }
 
@@ -115,15 +186,41 @@ export default function ExecutionDetailPage() {
             </p>
           )}
         </div>
-        {execution && ACTIVE.has(execution.status) && (
+        {execution && ACTIVE.has(execution.status) ? (
           <Button variant="outline" onClick={handleCancel} disabled={cancelling}>
             {cancelling ? <CircleNotchIcon className="animate-spin" /> : <ProhibitIcon />}
             Cancel execution
           </Button>
-        )}
+        ) : execution ? (
+          <div className="flex flex-wrap gap-2">
+            {execution.status === 'FAILED' && (
+              <Button onClick={handleRetry} disabled={retrying || rerunning}>
+                {retrying ? (
+                  <CircleNotchIcon className="animate-spin" />
+                ) : (
+                  <ArrowCounterClockwiseIcon />
+                )}
+                Retry from failed step
+              </Button>
+            )}
+            <Button variant="outline" onClick={handleRunAgain} disabled={rerunning || retrying}>
+              {rerunning ? (
+                <CircleNotchIcon className="animate-spin" />
+              ) : (
+                <ArrowsClockwiseIcon />
+              )}
+              Run again
+            </Button>
+          </div>
+        ) : null}
       </div>
 
-      {error && <p className="text-destructive text-sm">{error}</p>}
+      {error && (
+        <Alert variant="destructive">
+          <WarningCircleIcon />
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      )}
 
       {execution && (
         <>
@@ -159,15 +256,18 @@ export default function ExecutionDetailPage() {
                         <div className="min-w-0 flex-1">
                           <button
                             type="button"
+                            aria-expanded={isOpen}
+                            aria-controls={`step-panel-${step.stepOrder}`}
                             className="hover:bg-muted/60 flex w-full flex-wrap items-center gap-2 rounded-lg px-2 py-1 text-left"
-                            onClick={() =>
+                            onClick={() => {
+                              userTouched.current.add(step.stepOrder)
                               setExpanded((prev) => {
                                 const next = new Set(prev)
                                 if (next.has(step.stepOrder)) next.delete(step.stepOrder)
                                 else next.add(step.stepOrder)
                                 return next
                               })
-                            }
+                            }}
                           >
                             <span className="text-sm font-medium">
                               {step.stepOrder}. {step.agentName}
@@ -186,7 +286,10 @@ export default function ExecutionDetailPage() {
                             />
                           </button>
                           {isOpen && (
-                            <div className="mt-1 mb-2 space-y-2 px-2">
+                            <div
+                              id={`step-panel-${step.stepOrder}`}
+                              className="mt-1 mb-2 space-y-2 px-2"
+                            >
                               {step.output !== null && (
                                 <div className="bg-muted/50 max-h-64 overflow-y-auto rounded-xl p-3 text-sm whitespace-pre-wrap">
                                   {step.output || '(empty output)'}
@@ -202,7 +305,8 @@ export default function ExecutionDetailPage() {
                                 size="xs"
                                 onClick={() => router.push(`/dashboard/runs/${step.runId}`)}
                               >
-                                Open run detail →
+                                Open run detail
+                                <ArrowRightIcon />
                               </Button>
                             </div>
                           )}

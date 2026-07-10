@@ -56,17 +56,24 @@ export async function costSummary(
     orderBy: { _sum: { costUsd: "desc" } },
   });
 
-  // Resolve display labels for workspace / agent ids.
+  // Cap the breakdown at the top spenders and fold the long tail into a single
+  // "Other" row. `grouped` is already ordered by spend desc, so slicing keeps
+  // the highest-cost rows. The grand total (totalsAgg) is unaffected.
+  const TOP_N = 50;
+  const topGroups = grouped.slice(0, TOP_N);
+  const restGroups = grouped.slice(TOP_N);
+
+  // Resolve display labels for workspace / agent ids — only for the visible top rows.
   const labels = new Map<string, string>();
   if (opts.groupBy === "workspace") {
-    const ids = grouped.map((g) => g.workspaceId).filter(Boolean);
+    const ids = topGroups.map((g) => g.workspaceId).filter(Boolean);
     const rows = await prisma.workspace.findMany({
       where: { tenantId, id: { in: ids } },
       select: { id: true, name: true },
     });
     for (const row of rows) labels.set(row.id, row.name);
   } else if (opts.groupBy === "agent") {
-    const ids = grouped.map((g) => g.agentId).filter((v): v is string => v !== null);
+    const ids = topGroups.map((g) => g.agentId).filter((v): v is string => v !== null);
     const rows = await prisma.agent.findMany({
       where: { tenantId, id: { in: ids } },
       select: { id: true, name: true },
@@ -74,7 +81,7 @@ export async function costSummary(
     for (const row of rows) labels.set(row.id, row.name);
   }
 
-  const breakdown: CostBreakdownRow[] = grouped.map((g) => {
+  const breakdown: CostBreakdownRow[] = topGroups.map((g) => {
     const key = String(g[groupField] ?? "unknown");
     return {
       key,
@@ -85,6 +92,27 @@ export async function costSummary(
       calls: g._count._all,
     };
   });
+
+  if (restGroups.length > 0) {
+    const other = restGroups.reduce(
+      (acc, g) => {
+        acc.inputTokens += g._sum.inputTokens ?? 0;
+        acc.outputTokens += g._sum.outputTokens ?? 0;
+        acc.costUsd += Number(g._sum.costUsd ?? 0);
+        acc.calls += g._count._all;
+        return acc;
+      },
+      { inputTokens: 0, outputTokens: 0, costUsd: 0, calls: 0 }
+    );
+    breakdown.push({
+      key: "__other__",
+      label: `Other (${restGroups.length} more)`,
+      inputTokens: other.inputTokens,
+      outputTokens: other.outputTokens,
+      costUsd: other.costUsd,
+      calls: other.calls,
+    });
+  }
 
   return {
     from: opts.from?.toISOString() ?? null,

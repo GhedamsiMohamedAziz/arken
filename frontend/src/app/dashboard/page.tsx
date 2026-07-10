@@ -1,13 +1,14 @@
 'use client'
 
 import Link from 'next/link'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ArrowRightIcon,
   CheckCircleIcon,
   ClockIcon,
   CoinsIcon,
   CubeIcon,
+  GaugeIcon,
   ListChecksIcon,
   PlusIcon,
   RocketLaunchIcon,
@@ -37,6 +38,7 @@ import {
   type Workspace,
 } from '@/lib/platform-api'
 import { billingApi, isUnlimited, type BillingState } from '@/lib/billing-api'
+import { useWorkspaceSelection } from '@/lib/use-workspace-selection'
 import { cn } from '@/lib/utils'
 
 /* ------------------------------------------------------------------ */
@@ -81,12 +83,14 @@ function StatTile({
   icon: Icon,
   label,
   value,
+  valueClassName,
   sub,
   children,
 }: {
   icon: React.ComponentType<{ className?: string; weight?: 'fill' | 'bold' }>
   label: string
   value: string
+  valueClassName?: string
   sub?: string
   children?: React.ReactNode
 }) {
@@ -96,7 +100,11 @@ function StatTile({
         <Icon className="size-3.5 shrink-0" weight="bold" />
         <span className="truncate">{label}</span>
       </div>
-      <div className="mt-2 truncate font-mono text-2xl font-semibold tabular-nums">{value}</div>
+      <div
+        className={cn('mt-2 truncate font-mono text-2xl font-semibold tabular-nums', valueClassName)}
+      >
+        {value}
+      </div>
       {sub && <div className="text-muted-foreground mt-1 truncate text-xs">{sub}</div>}
       {children}
     </div>
@@ -169,11 +177,11 @@ function EmptyCta({
 /* Page                                                                */
 /* ------------------------------------------------------------------ */
 
-export default function DashboardPage() {
+function DashboardPageInner() {
   const { user } = useAuth()
 
   const [workspaces, setWorkspaces] = useState<Workspace[] | null>(null)
-  const [workspaceId, setWorkspaceId] = useState('')
+  const [workspaceId, setWorkspaceId] = useWorkspaceSelection(workspaces)
 
   const [runs, setRuns] = useState<Run[]>([])
   const [schedules, setSchedules] = useState<TriggerSchedule[]>([])
@@ -185,15 +193,12 @@ export default function DashboardPage() {
   const [fetchedAt, setFetchedAt] = useState<number>(() => 0)
   const [error, setError] = useState<string | null>(null)
 
-  /* Pick workspaces once — same pattern as the cockpit. */
+  /* Load workspaces once — selection is resolved by useWorkspaceSelection. */
   useEffect(() => {
     platformApi
       .listWorkspaces()
       .then(({ workspaces }) => {
-        const usable = workspaces.filter((w) => w.status !== 'DELETED')
-        setWorkspaces(usable)
-        const preferred = usable.find((w) => w.status === 'RUNNING') ?? usable[0]
-        if (preferred) setWorkspaceId(preferred.id)
+        setWorkspaces(workspaces.filter((w) => w.status !== 'DELETED'))
       })
       .catch((e) => {
         setError(e instanceof Error ? e.message : 'Failed to load workspaces')
@@ -281,7 +286,7 @@ export default function DashboardPage() {
             <Skeleton key={i} className="h-28 rounded-2xl" />
           ))}
         </div>
-        <div className="grid gap-4 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
           <Skeleton className="h-80 rounded-2xl lg:col-span-2" />
           <Skeleton className="h-80 rounded-2xl" />
         </div>
@@ -396,24 +401,37 @@ export default function DashboardPage() {
               icon={CubeIcon}
               label="Active workspaces"
               value={`${activeWorkspaces}/${workspaces?.length ?? 0}`}
+              valueClassName={
+                activeWorkspaces === 0 && (workspaces?.length ?? 0) > 0
+                  ? 'text-amber-600 dark:text-amber-500'
+                  : undefined
+              }
               sub={activeWorkspaces === 0 ? 'All workspaces stopped' : 'running now'}
             />
           </div>
 
           {/* Activity + Automations */}
-          <div className="grid gap-4 lg:grid-cols-3" data-reveal>
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-3" data-reveal>
             <Panel
               title="Recent activity"
               icon={ListChecksIcon}
               className="lg:col-span-2"
               right={
                 recentRuns.length > 0 ? (
-                  <Button variant="ghost" size="sm" asChild>
-                    <Link href="/dashboard/runs">
-                      All runs
-                      <ArrowRightIcon />
-                    </Link>
-                  </Button>
+                  <div className="flex items-center gap-1">
+                    <Button variant="ghost" size="sm" asChild>
+                      <Link href="/dashboard/cockpit">
+                        <GaugeIcon />
+                        Live view
+                      </Link>
+                    </Button>
+                    <Button variant="ghost" size="sm" asChild>
+                      <Link href="/dashboard/runs">
+                        All runs
+                        <ArrowRightIcon />
+                      </Link>
+                    </Button>
+                  </div>
                 ) : null
               }
             >
@@ -508,5 +526,13 @@ export default function DashboardPage() {
         </>
       )}
     </Reveal>
+  )
+}
+
+export default function DashboardPage() {
+  return (
+    <Suspense>
+      <DashboardPageInner />
+    </Suspense>
   )
 }

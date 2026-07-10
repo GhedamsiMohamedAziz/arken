@@ -1,9 +1,39 @@
-import { MeterKind, Prisma, WorkspaceStatus } from "@prisma/client";
+import { MeterKind, Prisma, Role, WorkspaceStatus } from "@prisma/client";
 import { prisma } from "../prisma";
 import { config } from "../config";
 import { logger } from "../logger";
 import { HttpError } from "../middleware/error";
-import { entitlementsFor, isUnlimited } from "./plans";
+import { entitlementsFor, isUnlimited, type Entitlements } from "./plans";
+
+/**
+ * Loud spend-cap alert (flagship hardening): when the cap is hit, runs start
+ * failing with 402 — tell the tenant's admins/owners ONCE per period so they
+ * can raise the cap, instead of watching agents silently fail. Best-effort +
+ * de-duped; never blocks the 402.
+ */
+async function notifySpendCapReached(tenantId: string, cap: number, periodStart: Date): Promise<void> {
+  const title = "Spend cap reached";
+  const already = await prisma.notification.findFirst({
+    where: { tenantId, title, createdAt: { gte: periodStart } },
+    select: { id: true },
+  });
+  if (already) return;
+  const admins = await prisma.user.findMany({
+    where: { tenantId, role: { in: [Role.ADMIN, Role.OWNER] } },
+    select: { id: true },
+  });
+  if (admins.length === 0) return;
+  await prisma.notification
+    .createMany({
+      data: admins.map((a) => ({
+        userId: a.id,
+        tenantId,
+        title,
+        body: `Your monthly LLM spend hit the $${cap} cap. New agent runs are blocked until you raise the cap or upgrade.`,
+      })),
+    })
+    .catch(() => undefined);
+}
 
 /**
  * Phase 2 metering + enforcement.
@@ -144,10 +174,23 @@ export async function assertWorkspaceCreationAllowed(tenantId: string): Promise<
 }
 
 /**
- * Remote-MCP feature gate. No-op unless `BILLING_ENFORCE_QUOTAS` is on. Throws
- * a 402 when the tenant's plan does not include the `remoteMcp` entitlement.
+ * Generic plan-feature gate. No-op unless `BILLING_ENFORCE_QUOTAS` is on. Throws
+ * a 402 when the tenant's plan does not include the named feature entitlement.
+ * The single source of truth for "is this paid feature usable on this plan" —
+ * routes/services call this instead of trusting role checks alone (a role gate
+ * says WHO may act, not whether the plan includes the capability at all).
  */
-export async function assertRemoteMcpAllowed(tenantId: string): Promise<void> {
+type PlanFeature = keyof Entitlements["features"];
+
+const FEATURE_UPSELL: Record<PlanFeature, string> = {
+  remoteMcp: "Remote MCP servers are not included in your plan. Upgrade to Pro or higher.",
+  rbac: "Role-based access control is not included in your plan. Upgrade to Team or higher.",
+  audit: "The audit log is not included in your plan. Upgrade to Team or higher.",
+  sso: "Single sign-on is an Enterprise feature. Contact us to upgrade.",
+  vpc: "VPC deployment is an Enterprise feature. Contact us to upgrade.",
+};
+
+export async function assertFeatureEntitled(tenantId: string, feature: PlanFeature): Promise<void> {
   if (!config.BILLING_ENFORCE_QUOTAS) return;
 
   const sub = await prisma.subscription.findUnique({
@@ -155,13 +198,17 @@ export async function assertRemoteMcpAllowed(tenantId: string): Promise<void> {
     select: { plan: true },
   });
   const ent = entitlementsFor(sub?.plan ?? "FREE");
-  if (!ent.features.remoteMcp) {
-    throw new HttpError(
-      402,
-      "FEATURE_NOT_IN_PLAN",
-      "Remote MCP servers are not included in your plan. Upgrade to Pro or higher."
-    );
+  if (!ent.features[feature]) {
+    throw new HttpError(402, "FEATURE_NOT_IN_PLAN", FEATURE_UPSELL[feature]);
   }
+}
+
+/**
+ * Remote-MCP feature gate. No-op unless `BILLING_ENFORCE_QUOTAS` is on. Throws
+ * a 402 when the tenant's plan does not include the `remoteMcp` entitlement.
+ */
+export async function assertRemoteMcpAllowed(tenantId: string): Promise<void> {
+  return assertFeatureEntitled(tenantId, "remoteMcp");
 }
 
 /**
@@ -184,6 +231,8 @@ export async function assertSpendCapNotExceeded(tenantId: string): Promise<void>
     _sum: { costUsd: true },
   });
   if (Number(agg._sum.costUsd ?? 0) >= cap) {
+    // Alert the tenant's admins (once per period), then block the call.
+    void notifySpendCapReached(tenantId, cap, periodStart);
     throw new HttpError(
       402,
       "SPEND_CAP_EXCEEDED",

@@ -3,10 +3,22 @@ import { Role } from "@prisma/client";
 import { z } from "zod";
 import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
 import { validateBody } from "../middleware/error";
-import { deleteAgent, getAgent, toPublicAgent, updateAgent } from "../services/agent.service";
+import {
+  deleteAgent,
+  getAgent,
+  listAllAgents,
+  toPublicAgent,
+  updateAgent,
+} from "../services/agent.service";
 
 export const agentsRouter = Router();
 agentsRouter.use(requireAuth);
+
+// Tenant-wide list — mounted before '/:id' so '/' isn't captured as an id.
+agentsRouter.get("/", async (req: AuthedRequest, res: Response) => {
+  const agents = await listAllAgents(req.auth!.tenantId);
+  res.json({ agents });
+});
 
 agentsRouter.get("/:id", async (req: AuthedRequest, res: Response) => {
   const agent = await getAgent(req.auth!.tenantId, String(req.params.id));

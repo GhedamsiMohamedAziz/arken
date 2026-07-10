@@ -40,29 +40,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [loading, setLoading] = useState(true)
 
-  // Restore the session from a stored token on first load.
+  // Restore the session on first load. The session rides an httpOnly cookie, so
+  // we always ask /me — it succeeds from the cookie alone. A legacy localStorage
+  // token is sent as a Bearer fallback (the backend upgrades it to a cookie);
+  // once /me succeeds we drop it, so the token is no longer JS-readable.
   useEffect(() => {
-    if (!localStorage.getItem('token')) {
-      setLoading(false)
-      return
-    }
     api
       .me()
-      .then(({ user }) => setUser(user))
+      .then(({ user }) => {
+        setUser(user)
+        localStorage.removeItem('token')
+      })
       .catch(() => localStorage.removeItem('token'))
       .finally(() => setLoading(false))
   }, [])
 
   const login = useCallback(async (email: string, password: string) => {
-    const { token, user } = await api.login(email, password)
-    localStorage.setItem('token', token)
+    // The response sets the httpOnly session cookie; nothing is kept in JS.
+    const { user } = await api.login(email, password)
     setUser(user)
   }, [])
 
   const register = useCallback(
     async (name: string, email: string, password: string, organization?: string) => {
-      const { token, user } = await api.register(name, email, password, organization)
-      localStorage.setItem('token', token)
+      const { user } = await api.register(name, email, password, organization)
       setUser(user)
     },
     [],
@@ -92,6 +93,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const logout = useCallback(() => {
+    // Best-effort server-side cookie clear; local state is cleared immediately.
+    void api.logout().catch(() => undefined)
     localStorage.removeItem('token')
     setUser(null)
   }, [])

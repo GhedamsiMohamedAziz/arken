@@ -6,6 +6,7 @@ import { getAgent } from "./agent.service";
 import { getWorkspace } from "./workspace.service";
 import { enqueueRun, requestCancel } from "../queue/runner";
 import { assertRunAllowed, recordUsage } from "../billing/metering";
+import { assertTenantVerified } from "./user.service";
 
 export interface PublicRun {
   id: string;
@@ -25,12 +26,15 @@ export interface PublicRun {
   finishedAt: string | null;
   createdAt: string;
   trigger?: { id: string; source: string; triggerType: string } | null;
+  rerunOfRunId: string | null;
+  rerunOfAgentName: string | null;
 }
 
 type RunWithNames = Run & {
   agent?: { name: string } | null;
   workspace?: { name: string } | null;
   triggerRun?: { id: string; source: string; triggerType: string } | null;
+  rerunOf?: { agent?: { name: string } | null } | null;
 };
 
 export function toPublicRun(run: RunWithNames): PublicRun {
@@ -58,6 +62,8 @@ export function toPublicRun(run: RunWithNames): PublicRun {
           triggerType: run.triggerRun.triggerType,
         }
       : null,
+    rerunOfRunId: run.rerunOfRunId,
+    rerunOfAgentName: run.rerunOf?.agent?.name ?? null,
   };
 }
 
@@ -68,7 +74,10 @@ export async function createRun(
     agentId: string;
     input: string;
     timeoutMs?: number;
+    /** Task-scoped agent-loop budget — only ever tightens the plan cap. */
+    maxRounds?: number;
     idempotencyKey?: string;
+    rerunOfRunId?: string;
   }
 ): Promise<{ run: PublicRun; replayed: boolean }> {
   const workspace = await getWorkspace(tenantId, input.workspaceId); // 404 cross-tenant
@@ -86,6 +95,7 @@ export async function createRun(
   if (input.idempotencyKey) {
     const existing = await prisma.run.findFirst({
       where: { tenantId, idempotencyKey: input.idempotencyKey },
+      include: { rerunOf: { select: { agent: { select: { name: true } } } } },
     });
     if (existing) return { run: toPublicRun(existing), replayed: true };
   }
@@ -95,7 +105,25 @@ export async function createRun(
   // rejected, and before creation so nothing is queued that cannot be billed.
   await assertRunAllowed(tenantId);
 
-  let run: Run;
+  // Email-verification gate (no-op unless EMAIL_VERIFICATION_ENFORCED is on):
+  // an unverified tenant owner cannot spend metered agent time.
+  await assertTenantVerified(tenantId);
+
+  // Rerun lineage must reference a run in THIS tenant — never let a caller
+  // link a run to another tenant's run id via the self-relation.
+  let rerunOfRunId: string | null = null;
+  if (input.rerunOfRunId) {
+    const source = await prisma.run.findFirst({
+      where: { id: input.rerunOfRunId, tenantId },
+      select: { id: true },
+    });
+    if (!source) {
+      throw new HttpError(422, "VALIDATION_ERROR", "The run to rerun was not found.");
+    }
+    rerunOfRunId = source.id;
+  }
+
+  let run: RunWithNames;
   try {
     run = await prisma.run.create({
       data: {
@@ -105,7 +133,9 @@ export async function createRun(
         status: RunStatus.QUEUED,
         input: input.input,
         idempotencyKey: input.idempotencyKey ?? null,
+        rerunOfRunId,
       },
+      include: { rerunOf: { select: { agent: { select: { name: true } } } } },
     });
   } catch (err) {
     // Concurrent replay of the same idempotency key.
@@ -116,17 +146,37 @@ export async function createRun(
     ) {
       const existing = await prisma.run.findFirst({
         where: { tenantId, idempotencyKey: input.idempotencyKey },
+        include: { rerunOf: { select: { agent: { select: { name: true } } } } },
       });
       if (existing) return { run: toPublicRun(existing), replayed: true };
     }
     throw err;
   }
 
+  // Enqueue BEFORE metering: if the durable queue is unreachable we fail the
+  // run closed and return a hard error, so the client never sees a QUEUED run
+  // that will never execute, and the tenant is not billed for it.
+  try {
+    await enqueueRun(run.id, tenantId, timeoutMs, input.maxRounds);
+  } catch {
+    await prisma.run
+      .update({
+        where: { id: run.id },
+        data: {
+          status: RunStatus.FAILED,
+          errorMessage: "Could not queue the run (queue unavailable).",
+          finishedAt: new Date(),
+        },
+      })
+      .catch(() => undefined);
+    throw new HttpError(503, "QUEUE_UNAVAILABLE", "The run could not be queued. Please retry.");
+  }
+
   // RUNS meter (top-level runs only; workflow steps + delegated children are
   // metered for compute in the runner, not counted against the run quota).
+  // Recorded only after a successful enqueue so a dropped run is never billed.
   await recordUsage({ tenantId, meter: MeterKind.RUNS, quantity: 1, idempotencyKey: `run:${run.id}` });
 
-  enqueueRun(run.id, tenantId, timeoutMs);
   return { run: toPublicRun(run), replayed: false };
 }
 
@@ -145,7 +195,11 @@ export async function listRuns(
       ...(filters.workspaceId ? { workspaceId: filters.workspaceId } : {}),
       ...(filters.status ? { status: filters.status } : {}),
     },
-    include: { agent: { select: { name: true } }, workspace: { select: { name: true } } },
+    include: {
+      agent: { select: { name: true } },
+      workspace: { select: { name: true } },
+      rerunOf: { select: { agent: { select: { name: true } } } },
+    },
     orderBy: { createdAt: "desc" },
     take: filters.limit + 1,
     ...(filters.cursor ? { cursor: { id: filters.cursor }, skip: 1 } : {}),
@@ -166,6 +220,7 @@ export async function getRun(tenantId: string, id: string): Promise<PublicRun> {
       agent: { select: { name: true } },
       workspace: { select: { name: true } },
       triggerRun: { select: { id: true, source: true, triggerType: true } },
+      rerunOf: { select: { agent: { select: { name: true } } } },
     },
   });
   if (!run) throw notFound();
@@ -181,6 +236,14 @@ export async function cancelRun(tenantId: string, id: string): Promise<PublicRun
   }
 
   await requestCancel(run.id);
-  const updated = await prisma.run.findFirst({ where: { id, tenantId } });
-  return toPublicRun(updated as Run);
+  const updated = await prisma.run.findFirst({
+    where: { id, tenantId },
+    include: {
+      agent: { select: { name: true } },
+      workspace: { select: { name: true } },
+      triggerRun: { select: { id: true, source: true, triggerType: true } },
+      rerunOf: { select: { agent: { select: { name: true } } } },
+    },
+  });
+  return toPublicRun(updated as RunWithNames);
 }

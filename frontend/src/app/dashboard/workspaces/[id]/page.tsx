@@ -13,6 +13,7 @@ import { useParams, useRouter } from 'next/navigation'
 import {
   ArrowLeftIcon,
   CircleNotchIcon,
+  ListChecksIcon,
   PlayIcon,
   ProhibitIcon,
   RobotIcon,
@@ -42,6 +43,8 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
+import { EmptyCta } from '@/components/empty-cta'
+import { Reveal } from '@/components/reveal'
 import {
   StatusBadge,
   formatCost,
@@ -67,13 +70,14 @@ export default function WorkspaceDetailPage() {
 
   const [workspace, setWorkspace] = useState<Workspace | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
+  const [models, setModels] = useState<string[]>([])
   const [runs, setRuns] = useState<Run[] | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   const [agentId, setAgentId] = useState<string>('')
   const [task, setTask] = useState('')
   const [customName, setCustomName] = useState('')
-  const [customModel, setCustomModel] = useState('claude-sonnet-4-6')
+  const [customModel, setCustomModel] = useState('claude-sonnet-5')
   const [customPrompt, setCustomPrompt] = useState('')
   const [launching, setLaunching] = useState(false)
 
@@ -92,6 +96,12 @@ export default function WorkspaceDetailPage() {
       setWorkspace(wsRes.workspace)
       setAgents(agentsRes.agents)
       setRuns(runsRes.runs)
+      // Mid-run continuity: if a run is still in flight (e.g. after navigating
+      // away and back), adopt it so polling + the log stream resume.
+      const inFlight = runsRes.runs.find((r) => !TERMINAL.has(r.status))
+      if (inFlight) {
+        setActiveRun((prev) => (prev && !TERMINAL.has(prev.status) ? prev : inFlight))
+      }
       setError(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load workspace.')
@@ -99,13 +109,56 @@ export default function WorkspaceDetailPage() {
   }, [workspaceId])
 
   useEffect(() => {
-    load()
-  }, [load])
+    let active = true
+    Promise.all([
+      platformApi.getWorkspace(workspaceId),
+      platformApi.listAgents(workspaceId),
+      platformApi.listRuns({ workspaceId, limit: 10 }),
+    ])
+      .then(([wsRes, agentsRes, runsRes]) => {
+        if (!active) return
+        setWorkspace(wsRes.workspace)
+        setAgents(agentsRes.agents)
+        setRuns(runsRes.runs)
+        // Mid-run continuity: if a run is still in flight (e.g. after navigating
+        // away and back), adopt it so polling + the log stream resume.
+        const inFlight = runsRes.runs.find((r) => !TERMINAL.has(r.status))
+        if (inFlight) {
+          setActiveRun((prev) => (prev && !TERMINAL.has(prev.status) ? prev : inFlight))
+        }
+        setError(null)
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Unable to load workspace.')
+      })
+    return () => {
+      active = false
+    }
+  }, [workspaceId])
+
+  // Curated model list for the custom-agent form — fetch once on mount.
+  useEffect(() => {
+    let active = true
+    platformApi
+      .listModels()
+      .then(({ models }) => {
+        if (active) setModels(models)
+      })
+      .catch(() => {
+        // Non-fatal — the Select falls back to the current value only.
+      })
+    return () => {
+      active = false
+    }
+  }, [])
 
   // Default agent selection once agents arrive.
-  useEffect(() => {
-    if (!agentId && agents.length > 0) setAgentId(agents[0].id)
-  }, [agents, agentId])
+  const firstAgentId = agents[0]?.id ?? ''
+  const [defaultedAgentKey, setDefaultedAgentKey] = useState(firstAgentId)
+  if (defaultedAgentKey !== firstAgentId) {
+    setDefaultedAgentKey(firstAgentId)
+    if (!agentId) setAgentId(firstAgentId)
+  }
 
   // Poll the active run every 2 s until terminal; SSE feeds the log panel.
   useEffect(() => {
@@ -154,6 +207,12 @@ export default function WorkspaceDetailPage() {
   }, [logs])
 
   const isCustom = agentId === CUSTOM
+
+  // Ensure the current value stays selectable even if it isn't in the fetched list.
+  const modelOptions = useMemo(
+    () => (models.includes(customModel) ? models : [customModel, ...models]),
+    [models, customModel],
+  )
 
   async function handleRun(e: FormEvent) {
     e.preventDefault()
@@ -211,13 +270,14 @@ export default function WorkspaceDetailPage() {
   }
 
   const runActive = activeRun !== null && !TERMINAL.has(activeRun.status)
+  const workspaceRunning = workspace?.status === 'RUNNING'
   const canRun = useMemo(() => {
-    if (launching || runActive || task.trim().length === 0) return false
+    if (!workspaceRunning || launching || runActive || task.trim().length === 0) return false
     if (isCustom) {
       return customName.trim().length >= 2 && customPrompt.trim().length >= 10
     }
     return agentId !== ''
-  }, [launching, runActive, task, isCustom, customName, customPrompt, agentId])
+  }, [workspaceRunning, launching, runActive, task, isCustom, customName, customPrompt, agentId])
 
   if (workspace === null && !error) {
     return (
@@ -228,9 +288,27 @@ export default function WorkspaceDetailPage() {
     )
   }
 
+  if (workspace === null && error) {
+    return (
+      <div className="space-y-6">
+        <Link
+          href="/dashboard/workspaces"
+          className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1.5 text-sm transition-colors"
+        >
+          <ArrowLeftIcon className="size-3.5" />
+          Workspaces
+        </Link>
+        <Alert variant="destructive">
+          <WarningCircleIcon />
+          <AlertDescription>{error}</AlertDescription>
+        </Alert>
+      </div>
+    )
+  }
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <Reveal className="space-y-6">
+      <div data-reveal className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <Link
             href="/dashboard/workspaces"
@@ -265,7 +343,7 @@ export default function WorkspaceDetailPage() {
         </Alert>
       )}
 
-      <div className="grid gap-6 lg:grid-cols-2">
+      <div data-reveal className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Run an agent */}
         <Card>
           <CardHeader>
@@ -277,9 +355,9 @@ export default function WorkspaceDetailPage() {
           <CardContent>
             <form onSubmit={handleRun} className="space-y-4">
               <div className="space-y-2">
-                <Label>Agent</Label>
+                <Label htmlFor="agent">Agent</Label>
                 <Select value={agentId} onValueChange={setAgentId}>
-                  <SelectTrigger className="w-full">
+                  <SelectTrigger id="agent" className="w-full">
                     <SelectValue placeholder="Choose an agent" />
                   </SelectTrigger>
                   <SelectContent>
@@ -295,7 +373,7 @@ export default function WorkspaceDetailPage() {
 
               {isCustom && (
                 <div className="space-y-4 rounded-xl border p-4">
-                  <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <div className="space-y-2">
                       <Label htmlFor="agent-name">Name</Label>
                       <Input
@@ -307,11 +385,18 @@ export default function WorkspaceDetailPage() {
                     </div>
                     <div className="space-y-2">
                       <Label htmlFor="agent-model">Model</Label>
-                      <Input
-                        id="agent-model"
-                        value={customModel}
-                        onChange={(e) => setCustomModel(e.target.value)}
-                      />
+                      <Select value={customModel} onValueChange={setCustomModel}>
+                        <SelectTrigger id="agent-model" className="w-full">
+                          <SelectValue placeholder="Choose a model" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {modelOptions.map((model) => (
+                            <SelectItem key={model} value={model}>
+                              {model}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
                     </div>
                   </div>
                   <div className="space-y-2">
@@ -346,6 +431,11 @@ export default function WorkspaceDetailPage() {
                 )}
                 {runActive ? 'Run in progress…' : 'Run agent'}
               </Button>
+              {!workspaceRunning && workspace && (
+                <p className="text-muted-foreground text-center text-xs">
+                  Start the workspace to run agents — use the button in the header above.
+                </p>
+              )}
             </form>
           </CardContent>
         </Card>
@@ -370,10 +460,13 @@ export default function WorkspaceDetailPage() {
           <CardContent>
             <div
               ref={logRef}
-              className="bg-zinc-950 h-72 overflow-y-auto rounded-xl p-4 font-mono text-xs leading-relaxed text-zinc-100"
+              role="log"
+              aria-live="polite"
+              aria-label="Live run logs"
+              className="bg-foreground text-background h-72 overflow-y-auto rounded-xl p-4 font-mono text-xs leading-relaxed"
             >
               {logs.length === 0 ? (
-                <span className="text-zinc-500">
+                <span className="text-background/60">
                   {runActive ? 'Waiting for output…' : 'Run an agent to see its logs here.'}
                 </span>
               ) : (
@@ -399,17 +492,24 @@ export default function WorkspaceDetailPage() {
       </div>
 
       {/* Run history */}
-      <Card>
+      <Card data-reveal>
         <CardHeader>
-          <CardTitle className="text-base">Run history</CardTitle>
+          <div className="flex items-center justify-between">
+            <CardTitle className="text-base">Run history</CardTitle>
+            <Button variant="ghost" size="sm" asChild>
+              <Link href={`/dashboard/runs?workspaceId=${workspaceId}`}>View all</Link>
+            </Button>
+          </div>
         </CardHeader>
         <CardContent>
           {runs === null ? (
             <Skeleton className="h-24 w-full" />
           ) : runs.length === 0 ? (
-            <p className="text-muted-foreground py-8 text-center text-sm">
-              No runs in this workspace yet.
-            </p>
+            <EmptyCta
+              icon={ListChecksIcon}
+              title="No runs yet"
+              body="Use the Run an agent form above — every execution in this workspace lands here."
+            />
           ) : (
             <Table>
               <TableHeader>
@@ -429,15 +529,25 @@ export default function WorkspaceDetailPage() {
                     className="cursor-pointer"
                     onClick={() => router.push(`/dashboard/runs/${run.id}`)}
                   >
-                    <TableCell className="font-medium">{run.agentName}</TableCell>
+                    <TableCell>
+                      <Link
+                        href={`/dashboard/runs/${run.id}`}
+                        className="font-medium hover:underline"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {run.agentName}
+                      </Link>
+                    </TableCell>
                     <TableCell>
                       <StatusBadge status={run.status} />
                     </TableCell>
                     <TableCell>{formatDuration(run.startedAt, run.finishedAt)}</TableCell>
-                    <TableCell className="tabular-nums">
+                    <TableCell className="font-mono tabular-nums">
                       {formatTokens(run.inputTokens + run.outputTokens)}
                     </TableCell>
-                    <TableCell className="tabular-nums">{formatCost(run.costUsd)}</TableCell>
+                    <TableCell className="font-mono tabular-nums">
+                      {formatCost(run.costUsd)}
+                    </TableCell>
                     <TableCell className="text-muted-foreground">
                       {formatRelative(run.createdAt)}
                     </TableCell>
@@ -448,6 +558,6 @@ export default function WorkspaceDetailPage() {
           )}
         </CardContent>
       </Card>
-    </div>
+    </Reveal>
   )
 }

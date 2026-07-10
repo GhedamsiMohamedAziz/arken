@@ -166,6 +166,78 @@ export async function createInvitation(input: {
   };
 }
 
+/**
+ * Re-sends a still-pending invitation: mints a fresh token, refreshes the
+ * expiry window (same as a brand-new invite) and re-emails the link to the same
+ * address. Accepted or unknown invitations 404 — same rule as revoke.
+ */
+export async function resendInvitation(
+  tenantId: string,
+  invitationId: string
+): Promise<PendingInvitation> {
+  const existing = await prisma.invitation.findFirst({
+    where: { id: invitationId, tenantId },
+  });
+  if (!existing || existing.acceptedAt) {
+    throw new HttpError(404, "NOT_FOUND", "Invitation not found.");
+  }
+
+  const token = randomBytes(32).toString("hex");
+  const invitation = await prisma.invitation.update({
+    where: { id: existing.id },
+    data: {
+      tokenHash: sha256(token),
+      expiresAt: new Date(Date.now() + INVITATION_TTL_MS),
+    },
+    include: { invitedBy: { select: { name: true } }, tenant: { select: { name: true } } },
+  });
+
+  const link = `${config.PUBLIC_BASE_URL.replace(/\/$/, "")}/signup?invite=${token}`;
+  const { sent } = await sendEmail({
+    to: invitation.email,
+    subject: `You've been invited to join ${invitation.tenant.name} on Arken`,
+    html: `<p>Hi,</p>
+<p>${invitation.invitedBy.name} invited you to join <strong>${invitation.tenant.name}</strong> on Arken as ${invitation.role === Role.ADMIN ? "an admin" : "a member"}.</p>
+<p>This invitation expires in 7 days. Accept it here:</p>
+<p><a href="${link}">${link}</a></p>`,
+  });
+  if (!sent) {
+    logger.info({ email: invitation.email, invitationId: invitation.id }, "invitation email not sent (dev transport or failure)");
+  }
+
+  return {
+    id: invitation.id,
+    email: invitation.email,
+    role: invitation.role,
+    invitedByName: invitation.invitedBy.name,
+    expiresAt: invitation.expiresAt.toISOString(),
+    createdAt: invitation.createdAt.toISOString(),
+  };
+}
+
+/**
+ * Public token inspection for the signup page: given a raw invite token, returns
+ * just enough to frame the join screen. Only for a pending, unexpired invite;
+ * anything else (unknown, accepted, expired) is a 404. Never leaks anything
+ * beyond the team name, inviter name and the invited email address.
+ */
+export async function inspectInvitation(
+  token: string
+): Promise<{ teamName: string; inviterName: string | null; email: string }> {
+  const invitation = await prisma.invitation.findUnique({
+    where: { tokenHash: sha256(token) },
+    include: { invitedBy: { select: { name: true } }, tenant: { select: { name: true } } },
+  });
+  if (!invitation || invitation.acceptedAt !== null || invitation.expiresAt <= new Date()) {
+    throw new HttpError(404, "NOT_FOUND", "This invitation is invalid or has expired.");
+  }
+  return {
+    teamName: invitation.tenant.name,
+    inviterName: invitation.invitedBy?.name ?? null,
+    email: invitation.email,
+  };
+}
+
 export async function revokeInvitation(tenantId: string, invitationId: string): Promise<void> {
   const invitation = await prisma.invitation.findFirst({
     where: { id: invitationId, tenantId },

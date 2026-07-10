@@ -1,5 +1,6 @@
 import { MCPServer, MCPServerType } from "@prisma/client";
 import { HttpError } from "../middleware/error";
+import { safeFetch } from "../lib/safe-fetch";
 
 /**
  * Host-side tool executors for remote MCP servers. The OAuth access token is
@@ -269,10 +270,10 @@ async function executeBrowserTool(tool: string, args: Args): Promise<unknown> {
   if (!/^https?:\/\//.test(url)) {
     throw new HttpError(422, "VALIDATION_ERROR", "url must be http(s).");
   }
-  const res = await fetch(url, {
-    headers: { "user-agent": "acme-agent-platform/1.0" },
-    signal: AbortSignal.timeout(30_000),
-    redirect: "follow",
+  // `url` is fully agent-controlled — go through safeFetch so it can't be aimed
+  // at loopback / private ranges / cloud metadata (directly or via a redirect).
+  const res = await safeFetch(url, {
+    headers: { "user-agent": "arken-agent-platform/1.0" },
   });
   const html = await res.text();
   const text = html
@@ -309,4 +310,22 @@ export async function executeRemoteTool(
   }
   const json = JSON.stringify(result ?? null);
   return { result, resultBytes: json.length };
+}
+
+/**
+ * Run a native app action (github/slack/google) with an already-resolved token.
+ * Shared by the MCP tool path AND the native flow engine, so an imported/native
+ * flow can execute a named app action (e.g. github.create_issue) with the
+ * workspace's stored credential — no Activepieces at runtime.
+ */
+export async function runProviderAction(
+  type: MCPServerType,
+  token: string,
+  tool: string,
+  args: Record<string, unknown>
+): Promise<unknown> {
+  if (type === MCPServerType.GITHUB) return executeGitHubTool(token, tool, args);
+  if (type === MCPServerType.SLACK) return executeSlackTool(token, tool, args);
+  if (type === MCPServerType.GOOGLE) return executeGoogleTool(token, tool, args);
+  throw new HttpError(422, "VALIDATION_ERROR", `No native action runner for ${type}.`);
 }

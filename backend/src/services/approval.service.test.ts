@@ -113,7 +113,7 @@ describe.skipIf(noDb)("services/approval (DB)", () => {
   it("creation: a PENDING approval is listed and counted", async () => {
     const { approval } = await makePausedExecution();
     const pending = await listApprovals(tenantId, { status: ApprovalStatus.PENDING, limit: 50 });
-    expect(pending.some((a) => a.id === approval.id)).toBe(true);
+    expect(pending.approvals.some((a) => a.id === approval.id)).toBe(true);
     expect(await countPendingApprovals(tenantId)).toBeGreaterThanOrEqual(1);
   });
 

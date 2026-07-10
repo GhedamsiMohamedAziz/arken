@@ -13,7 +13,7 @@ import {
   stopContainer,
 } from "../lib/docker";
 import { bullConnection, closeRedis, NODE_ID, publisher, subscriber } from "./redis";
-import { runtimeLimitsFor } from "./limits";
+import { clampMaxRounds, runtimeLimitsFor } from "./limits";
 import { mintRunToken, revokeRunToken } from "../llm/tokens";
 import { ensureWorkspaceRunning, stopWorkspaceIfIdle, touchWorkspace } from "../services/workspace.service";
 import { emit, finishRunEvents, pruneOldEvents, shutdownEvents } from "../events/event.service";
@@ -183,7 +183,7 @@ const TENANT_ACTIVE_PREFIX = "arken:tenant-active:";
 const TENANT_RETRY_DELAY_MS = 2_000;
 
 type RunsJobData =
-  | { kind: "run"; runId: string; tenantId: string; timeoutMs: number }
+  | { kind: "run"; runId: string; tenantId: string; timeoutMs: number; maxRounds?: number }
   | { kind: "work"; label: string; tenantId: string; workId: string };
 
 const JOB_OPTS = {
@@ -218,9 +218,18 @@ async function acquireTenantSlot(tenantId: string): Promise<boolean> {
   return true;
 }
 
+// Decrement-and-maybe-delete as ONE atomic step. A plain decr-then-del leaks a
+// concurrent acquire's incr if it interleaves between the two commands, letting
+// a tenant briefly run limit+1. The Lua body runs atomically on the Redis side,
+// so no acquire can slip in between the decrement and the cleanup delete.
+const RELEASE_SLOT_LUA = `
+local v = redis.call('decr', KEYS[1])
+if v <= 0 then redis.call('del', KEYS[1]) end
+return v
+`;
+
 async function releaseTenantSlot(tenantId: string): Promise<void> {
-  const left = await bullConnection().decr(TENANT_ACTIVE_PREFIX + tenantId);
-  if (left <= 0) await bullConnection().del(TENANT_ACTIVE_PREFIX + tenantId);
+  await bullConnection().eval(RELEASE_SLOT_LUA, 1, TENANT_ACTIVE_PREFIX + tenantId);
 }
 
 /** Slot counters are this process's live state: a crash leaks them, so they
@@ -277,7 +286,7 @@ async function processJob(job: Job<RunsJobData>, token?: string): Promise<void> 
   }
   try {
     if (job.data.kind === "run") {
-      await execute(job.data.runId, job.data.timeoutMs);
+      await execute(job.data.runId, job.data.timeoutMs, job.data.maxRounds);
     } else {
       const work = pendingWork.get(job.data.workId);
       if (work) {
@@ -316,6 +325,9 @@ export async function requestCancel(runId: string): Promise<void> {
       .remove(runJobId(runId))
       .catch((err) => logger.debug({ err, runId }, "queued job removal failed"));
     finishLogs(runId, RunStatus.CANCELLED);
+    // execute() never runs for a job cancelled while QUEUED, so its finally-block
+    // cleanup won't fire — drop the flag here to avoid leaking the Set entry.
+    cancelRequested.delete(runId);
     return;
   }
 
@@ -350,7 +362,7 @@ function parseResult(stdout: string): AgentResult | null {
 
 const STDERR_TAIL = 8 * 1024;
 
-async function execute(runId: string, timeoutMs: number): Promise<void> {
+async function execute(runId: string, timeoutMs: number, maxRoundsOverride?: number): Promise<void> {
   const run = await prisma.run.findUnique({
     where: { id: runId },
     include: { agent: true },
@@ -421,6 +433,8 @@ async function execute(runId: string, timeoutMs: number): Promise<void> {
     // Plan-based runtime limits (B4) — run-task reads them from the task JSON
     // instead of its hardcoded MAX_ROUNDS / COMMAND_TIMEOUT_MS constants.
     const limits = await runtimeLimitsFor(run.tenantId);
+    // Task-scoped budget: a per-run override can only TIGHTEN the plan cap.
+    const effectiveMaxRounds = clampMaxRounds(limits.maxRounds, maxRoundsOverride);
     const task = JSON.stringify({
       runId,
       agent: {
@@ -431,7 +445,7 @@ async function execute(runId: string, timeoutMs: number): Promise<void> {
       task: run.input,
       timeoutMs,
       limits: {
-        maxRounds: limits.maxRounds,
+        maxRounds: effectiveMaxRounds,
         commandTimeoutMs: limits.commandTimeoutMs,
       },
       llm: { baseUrl: gatewayUrl, token },
@@ -585,14 +599,27 @@ export function enqueueWork(tenantId: string, label: string, work: () => Promise
     });
 }
 
-export function enqueueRun(runId: string, tenantId: string, timeoutMs: number): void {
-  queue()
-    .add(
+/**
+ * Persists the run's job to the durable queue. Throws if the enqueue fails
+ * (e.g. Redis unreachable) so callers can fail the run CLOSED instead of
+ * leaving a QUEUED row that never executes and only clears at the next boot.
+ */
+export async function enqueueRun(
+  runId: string,
+  tenantId: string,
+  timeoutMs: number,
+  maxRounds?: number
+): Promise<void> {
+  try {
+    await queue().add(
       `run:${runId}`,
-      { kind: "run", runId, tenantId, timeoutMs },
+      { kind: "run", runId, tenantId, timeoutMs, maxRounds },
       { ...JOB_OPTS, jobId: runJobId(runId) }
-    )
-    .catch((err) => logger.error({ err, tenantId, runId }, "failed to enqueue run"));
+    );
+  } catch (err) {
+    logger.error({ err, tenantId, runId }, "failed to enqueue run");
+    throw err;
+  }
 }
 
 /**
@@ -632,8 +659,15 @@ export async function reconcile(): Promise<void> {
     let statusReason = ws.statusReason;
 
     if (!live) {
-      status = WorkspaceStatus.ERROR;
-      statusReason = "Container missing after backend restart.";
+      // A STOPPED workspace legitimately has no container (stopping removes it),
+      // so a missing container is only an error for one we expected to be up.
+      if (ws.status === WorkspaceStatus.STOPPED) {
+        status = WorkspaceStatus.STOPPED;
+        statusReason = null;
+      } else {
+        status = WorkspaceStatus.ERROR;
+        statusReason = "Container missing after backend restart.";
+      }
     } else if (live.State === "running") {
       status = WorkspaceStatus.RUNNING;
       statusReason = null;
@@ -670,9 +704,21 @@ export async function reconcile(): Promise<void> {
 
   for (const run of active) {
     if (run.status === RunStatus.QUEUED) {
-      const job = await queue()
-        .getJob(runJobId(run.id))
-        .catch(() => null);
+      // Distinguish "job is genuinely gone" from "Redis errored transiently".
+      // Boot is exactly when Redis is flakiest; failing a QUEUED run on a
+      // lookup error would drop a still-durable job (the worker would later
+      // dequeue it and execute() would early-return on the now-FAILED status).
+      // On error, leave the run QUEUED for a later pass rather than lose it.
+      let job;
+      try {
+        job = await queue().getJob(runJobId(run.id));
+      } catch (err) {
+        logger.warn(
+          { err, runId: run.id },
+          "reconciliation: getJob failed (Redis?) — leaving QUEUED run untouched"
+        );
+        continue;
+      }
       if (job) {
         logger.info({ runId: run.id }, "reconciliation: queued run has a persisted job — kept");
         continue;

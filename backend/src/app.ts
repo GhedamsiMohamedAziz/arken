@@ -1,5 +1,6 @@
 import express, { Express } from "express";
 import cors from "cors";
+import cookieParser from "cookie-parser";
 import helmet from "helmet";
 import { config } from "./config";
 import { errorHandler } from "./middleware/error";
@@ -11,6 +12,7 @@ import { workspacesRouter } from "./routes/workspaces";
 import { runsRouter } from "./routes/runs";
 import { costsRouter } from "./routes/costs";
 import { agentsRouter } from "./routes/agents";
+import { modelsRouter } from "./routes/models";
 import {
   workflowExecutionsRouter,
   workflowsRouter,
@@ -26,15 +28,25 @@ import {
   workspaceTriggersRouter,
 } from "./triggerdev/routes";
 import { adminRouter } from "./admin/routes";
+import { marketplaceRouter } from "./marketplace/routes";
+import { orgRouter } from "./routes/org";
+import { searchRouter } from "./routes/search";
+import { publicRouter } from "./routes/public";
+import { gatherRouter } from "./gather/routes";
 import { billingRouter, stripeWebhookHandler } from "./billing/routes";
 import { prisma } from "./prisma";
 import { pingDocker } from "./lib/docker";
+import { healthReport } from "./services/health.service";
 
 export function createApp(): Express {
   const app = express();
   app.disable("x-powered-by");
   app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
-  app.use(cors({ origin: config.corsOrigins }));
+  // credentials:true is required so the browser sends the httpOnly session
+  // cookie on cross-origin API calls; origin must be an explicit allowlist
+  // (never "*") for credentialed CORS.
+  app.use(cors({ origin: config.corsOrigins, credentials: true }));
+  app.use(cookieParser());
 
   // Stripe webhook needs the RAW request bytes for signature verification, so it
   // is registered BEFORE express.json() (which would otherwise consume the body).
@@ -44,10 +56,21 @@ export function createApp(): Express {
     stripeWebhookHandler
   );
 
-  app.use(express.json({ limit: "1mb" }));
+  // Stash the raw request bytes so webhook HMAC verification can sign exactly
+  // what was received (re-serializing the parsed JSON would change the bytes).
+  app.use(
+    express.json({
+      limit: "1mb",
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    }),
+  );
 
-  app.get("/api/health", (_req, res) => {
-    res.json({ status: "ok" });
+  // Liveness/readiness: checks Postgres + Redis; 503 if any dependency is down.
+  app.get("/api/health", async (_req, res) => {
+    const report = await healthReport();
+    res.status(report.status === "ok" ? 200 : 503).json(report);
   });
 
   app.get("/healthz", async (_req, res) => {
@@ -85,6 +108,7 @@ export function createApp(): Express {
   app.use("/api/runs", runTraceRouter);
   app.use("/api/runs", runsRouter);
   app.use("/api/agents", agentsRouter);
+  app.use("/api/models", modelsRouter);
   app.use("/api/workflows", workflowsRouter);
   app.use("/api/workflow-executions", executionTraceRouter);
   app.use("/api/workflow-executions", workflowExecutionsRouter);
@@ -99,6 +123,12 @@ export function createApp(): Express {
   app.use("/api/trigger", triggerResourcesRouter);
   app.use("/api/hooks", hookIngressRouter);
   app.use("/api/admin", adminRouter);
+  app.use("/api/marketplace", marketplaceRouter);
+  app.use("/api/org", orgRouter);
+  app.use("/api/search", searchRouter);
+  app.use("/api/gather", gatherRouter);
+  // Auth-free: token-gated public run replay (share links). No requireAuth.
+  app.use("/api/public", publicRouter);
 
   app.use((_req, res) => {
     res.status(404).json({ error: { code: "NOT_FOUND", message: "Route not found." } });

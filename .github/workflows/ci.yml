@@ -25,6 +25,35 @@ jobs:
 
   backend-tests:
     runs-on: ubuntu-latest
+    # Postgres + Redis so the DB-integration suites (governance, approval,
+    # metering, tenant-isolation) actually run instead of self-skipping.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: platform
+          POSTGRES_PASSWORD: platform
+          POSTGRES_DB: platform
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U platform -d platform"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 15
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6390:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgresql://platform:platform@localhost:5433/platform
+      REDIS_URL: redis://localhost:6390
+      JWT_SECRET: ci-test-secret
     defaults:
       run:
         working-directory: backend
@@ -37,8 +66,7 @@ jobs:
           cache-dependency-path: backend/package-lock.json
       - run: npm ci
       - run: npx prisma generate
-      # No DATABASE_URL in this job: DB-backed suites self-skip
-      # (describe.skipIf), only pure unit tests run.
+      - run: npx prisma db push --skip-generate # create the schema for DB-backed tests
       - run: npx vitest run
 
   frontend:

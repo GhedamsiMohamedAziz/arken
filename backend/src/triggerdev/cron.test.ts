@@ -3,12 +3,36 @@
  * scheduler. Pure logic — no DB, no Trigger.dev.
  */
 import { describe, expect, it } from "vitest";
-import { cronMatches, isValidCron } from "./cron";
+import { cronMatches, isValidCron, mostRecentMatch } from "./cron";
 
 // Local-time date helper: cronMatches uses getMinutes()/getHours()/getDay().
 // 2026-07-05 is a Sunday.
 const at = (y: number, mo: number, d: number, h: number, mi: number) =>
   new Date(y, mo - 1, d, h, mi, 0, 0);
+
+describe("mostRecentMatch (missed-schedule catch-up)", () => {
+  // A weekday 08:45 digest (local time).
+  const cron = "45 8 * * 1-5"; // 2026-07-06 is a Monday
+
+  it("finds a missed occurrence when the process was down at fire time", () => {
+    // lastFired 08:00, now 08:50 → the 08:45 fire was missed.
+    const missed = mostRecentMatch(cron, at(2026, 7, 6, 8, 0), at(2026, 7, 6, 8, 50));
+    expect(missed?.getTime()).toBe(at(2026, 7, 6, 8, 45).getTime());
+  });
+
+  it("returns null when the occurrence already fired (after >= fire minute)", () => {
+    expect(mostRecentMatch(cron, at(2026, 7, 6, 8, 46), at(2026, 7, 6, 8, 50))).toBeNull();
+  });
+
+  it("returns null when no occurrence falls in the window", () => {
+    expect(mostRecentMatch(cron, at(2026, 7, 6, 9, 0), at(2026, 7, 6, 9, 30))).toBeNull();
+  });
+
+  it("does not fire on a weekend (cron respects the day-of-week field)", () => {
+    // 2026-07-05 is Sunday.
+    expect(mostRecentMatch(cron, at(2026, 7, 5, 8, 0), at(2026, 7, 5, 9, 0))).toBeNull();
+  });
+});
 
 describe("isValidCron", () => {
   it("accepts common valid expressions", () => {
@@ -100,5 +124,19 @@ describe("cronMatches", () => {
     expect(cronMatches("* * * *", at(2026, 7, 6, 12, 0))).toBe(false); // 4 fields
     expect(cronMatches("61 * * * *", at(2026, 7, 6, 12, 0))).toBe(false); // out of range
     expect(cronMatches("*/0 * * * *", at(2026, 7, 6, 12, 0))).toBe(false); // step 0
+  });
+
+  it("evaluates cron fields in the given IANA timezone", () => {
+    // 2026-07-06 13:00 UTC == 09:00 America/New_York (EDT, UTC-4).
+    const instant = new Date("2026-07-06T13:00:00Z");
+    expect(cronMatches("0 9 * * *", instant, "America/New_York")).toBe(true);
+    // The same instant is 13:00 UTC, so "0 9" must NOT match under UTC.
+    expect(cronMatches("0 9 * * *", instant, "UTC")).toBe(false);
+    expect(cronMatches("0 13 * * *", instant, "UTC")).toBe(true);
+    // Midnight rollover: 2026-07-07 01:00 UTC is still 2026-07-06 (Mon, 21:00)
+    // in New York — the weekday/day must reflect the zone, not UTC.
+    const rollover = new Date("2026-07-07T01:00:00Z");
+    expect(cronMatches("0 21 6 7 1", rollover, "America/New_York")).toBe(true); // Mon Jul 6, 21:00 NY
+    expect(cronMatches("0 21 6 7 1", rollover, "UTC")).toBe(false); // Tue Jul 7, 01:00 UTC
   });
 });

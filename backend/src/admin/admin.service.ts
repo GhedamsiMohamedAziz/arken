@@ -192,6 +192,47 @@ export async function listTriggerRuns(filters: AdminListFilters): Promise<{
   };
 }
 
+/* ---------- Tenant / workspace lookup (searchable admin filters) ---------- */
+
+export interface AdminLookupResult {
+  id: string;
+  label: string;
+}
+
+/**
+ * Case-insensitive name search for the admin trigger-run filters, so operators
+ * pick a tenant/workspace by name instead of pasting a raw id. Cross-tenant by
+ * design (the route guard requires a platform admin). Capped so a bare query
+ * can't return the whole table.
+ */
+export async function lookupTenants(
+  q: string,
+  limit = 20
+): Promise<AdminLookupResult[]> {
+  const term = q.trim();
+  const rows = await prisma.tenant.findMany({
+    where: term ? { name: { contains: term, mode: "insensitive" } } : {},
+    select: { id: true, name: true },
+    orderBy: { name: "asc" },
+    take: limit,
+  });
+  return rows.map((t) => ({ id: t.id, label: t.name }));
+}
+
+export async function lookupWorkspaces(
+  q: string,
+  limit = 20
+): Promise<AdminLookupResult[]> {
+  const term = q.trim();
+  const rows = await prisma.workspace.findMany({
+    where: term ? { name: { contains: term, mode: "insensitive" } } : {},
+    select: { id: true, name: true, tenant: { select: { name: true } } },
+    orderBy: { name: "asc" },
+    take: limit,
+  });
+  return rows.map((w) => ({ id: w.id, label: `${w.name} · ${w.tenant.name}` }));
+}
+
 /* ---------- Model catalog (ModelPricing) — platform-admin CRUD ---------- */
 
 export interface AdminModelPricingRow {

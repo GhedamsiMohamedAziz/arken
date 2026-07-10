@@ -41,6 +41,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { EmptyCta } from '@/components/empty-cta'
 import { Reveal } from '@/components/reveal'
 import { useAuth } from '@/lib/auth'
 import {
@@ -54,6 +55,11 @@ const PROVIDERS: ModelProvider[] = ['anthropic', 'openai']
 const PROVIDER_STYLE: Record<string, string> = {
   anthropic: 'bg-orange-500/10 text-orange-700 dark:text-orange-400',
   openai: 'bg-teal-500/10 text-teal-700 dark:text-teal-400',
+}
+
+const PROVIDER_LABEL: Record<ModelProvider, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
 }
 
 interface FormState {
@@ -84,6 +90,7 @@ export default function AdminModelsPage() {
   const [formError, setFormError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [togglingId, setTogglingId] = useState<string | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
 
   const load = useCallback(async () => {
     try {
@@ -95,9 +102,28 @@ export default function AdminModelsPage() {
     }
   }, [])
 
+  async function refresh() {
+    setRefreshing(true)
+    await load()
+    setRefreshing(false)
+  }
+
   useEffect(() => {
-    load()
-  }, [load])
+    let active = true
+    adminModelsApi
+      .list()
+      .then((res) => {
+        if (!active) return
+        setModels(res.models)
+        setError(null)
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Unable to load the model catalog.')
+      })
+    return () => {
+      active = false
+    }
+  }, [])
 
   async function toggleEnabled(row: AdminModelPricing) {
     setTogglingId(row.id)
@@ -186,8 +212,14 @@ export default function AdminModelsPage() {
           </p>
         </div>
         <div className="flex gap-2">
-          <Button variant="outline" size="icon" aria-label="Refresh" onClick={() => load()}>
-            <ArrowClockwiseIcon />
+          <Button
+            variant="outline"
+            size="icon"
+            aria-label="Refresh"
+            disabled={refreshing}
+            onClick={() => refresh()}
+          >
+            {refreshing ? <CircleNotchIcon className="animate-spin" /> : <ArrowClockwiseIcon />}
           </Button>
           <Button
             onClick={() => {
@@ -217,9 +249,23 @@ export default function AdminModelsPage() {
               ))}
             </div>
           ) : models.length === 0 ? (
-            <p className="text-muted-foreground py-16 text-center text-sm">
-              No models in the catalog yet. Add one to let agents use it.
-            </p>
+            <EmptyCta
+              size="card"
+              icon={CpuIcon}
+              title="No models yet"
+              body="Add a model to the catalog so agents can use it — pricing applies to every tenant."
+              action={
+                <Button
+                  onClick={() => {
+                    setFormError(null)
+                    setForm(EMPTY_FORM)
+                  }}
+                >
+                  <PlusIcon />
+                  Add model
+                </Button>
+              }
+            />
           ) : (
             <Table>
               <TableHeader>
@@ -240,13 +286,13 @@ export default function AdminModelsPage() {
                       <Badge
                         className={`border-0 font-medium ${PROVIDER_STYLE[row.provider] ?? ''}`}
                       >
-                        {row.provider}
+                        {PROVIDER_LABEL[row.provider] ?? row.provider}
                       </Badge>
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
+                    <TableCell className="text-right font-mono tabular-nums">
                       {formatRate(row.inputPerMTokUsd)}
                     </TableCell>
-                    <TableCell className="text-right tabular-nums">
+                    <TableCell className="text-right font-mono tabular-nums">
                       {formatRate(row.outputPerMTokUsd)}
                     </TableCell>
                     <TableCell>
@@ -310,18 +356,18 @@ export default function AdminModelsPage() {
                   </div>
                 )}
                 <div className="space-y-1.5">
-                  <Label>Provider</Label>
+                  <Label htmlFor="provider">Provider</Label>
                   <Select
                     value={form.provider}
                     onValueChange={(v) => setForm({ ...form, provider: v as ModelProvider })}
                   >
-                    <SelectTrigger className="w-full">
+                    <SelectTrigger id="provider" className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       {PROVIDERS.map((p) => (
                         <SelectItem key={p} value={p}>
-                          {p}
+                          {PROVIDER_LABEL[p] ?? p}
                         </SelectItem>
                       ))}
                     </SelectContent>

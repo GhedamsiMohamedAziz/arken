@@ -26,8 +26,10 @@ export default function ForgotPasswordPage() {
     setMessage(null)
     setSubmitting(true)
     try {
-      const res = await api.forgotPassword(email)
-      setMessage(res.message)
+      await api.forgotPassword(email)
+      // Anti-enumeration: always the same neutral copy on success, regardless of
+      // whether the account exists or what the server happens to return.
+      setMessage('If an account exists for that email, a reset link has been sent.')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to send reset link.')
     } finally {
@@ -52,9 +54,9 @@ export default function ForgotPasswordPage() {
           </Alert>
         )}
         {message && (
-          <Alert className="border-emerald-500/30 text-emerald-700 dark:text-emerald-400 [&>svg]:text-emerald-600 dark:[&>svg]:text-emerald-400">
+          <Alert variant="success">
             <CheckCircleIcon weight="fill" />
-            <AlertDescription className="text-inherit">{message}</AlertDescription>
+            <AlertDescription>{message}</AlertDescription>
           </Alert>
         )}
 

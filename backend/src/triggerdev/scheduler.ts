@@ -2,9 +2,10 @@ import { TriggerType, TriggerRunStatus } from "@prisma/client";
 import { prisma } from "../prisma";
 import { config } from "../config";
 import { logger } from "../logger";
-import { cronMatches } from "./cron";
+import { cronMatches, mostRecentMatch } from "./cron";
 import { enqueueTrigger } from "./client";
 import { dispatchTriggerRun } from "./dispatch.service";
+import { notifyWorkspaceOwner } from "../services/notification.service";
 
 /**
  * Cron firing:
@@ -42,7 +43,8 @@ async function tick(): Promise<void> {
   const schedules = await prisma.triggerSchedule.findMany({ where: { enabled: true } });
 
   for (const schedule of schedules) {
-    if (!cronMatches(schedule.cron, now)) continue;
+    // Evaluate the cron in the schedule's own timezone (default "UTC").
+    if (!cronMatches(schedule.cron, now, schedule.timezone)) continue;
     if (schedule.lastFiredAt && schedule.lastFiredAt >= currentMinute) continue;
 
     // Give the Trigger.dev platform-cron task first shot at its own schedules
@@ -167,18 +169,66 @@ async function reapStuckDispatches(): Promise<void> {
   }
 }
 
+/**
+ * Missed-schedule catch-up: the tick only fires the CURRENT minute, so if the
+ * process was down at a schedule's fire minute (e.g. the 8:45 digest while the
+ * backend was restarting) that occurrence is silently lost — the exact way a
+ * team stops trusting a scheduled flow. On boot (and periodically) we look back
+ * a bounded window, and for any schedule with a missed occurrence since its
+ * last fire, we fire it once (late) and alert the owner that it ran late.
+ * Bounded to the most recent missed occurrence within the window so a schedule
+ * that missed many fires doesn't unleash a backfill flood.
+ */
+const CATCHUP_WINDOW_MIN = 180;
+let catchUpTimer: NodeJS.Timeout | null = null;
+
+async function catchUpMissedSchedules(): Promise<void> {
+  const now = new Date();
+  const currentMinute = new Date(now);
+  currentMinute.setSeconds(0, 0);
+  const windowStart = new Date(now.getTime() - CATCHUP_WINDOW_MIN * 60_000);
+  const schedules = await prisma.triggerSchedule.findMany({ where: { enabled: true } });
+
+  for (const s of schedules) {
+    // Never look before the last fire, and never before the bounded window.
+    const after = s.lastFiredAt && s.lastFiredAt > windowStart ? s.lastFiredAt : windowStart;
+    const missed = mostRecentMatch(s.cron, after, currentMinute, s.timezone);
+    if (!missed) continue;
+    if (s.lastFiredAt && s.lastFiredAt >= missed) continue; // already fired that one
+
+    logger.warn(
+      { scheduleId: s.id, missedAt: missed.toISOString() },
+      "scheduled fire missed during downtime — catching up late"
+    );
+    // fireSchedule stamps lastFiredAt = now, so the guard above won't re-fire it.
+    await fireSchedule(s.id, `cron_${s.id}_${missed.getTime()}`).catch((err) =>
+      logger.error({ err, scheduleId: s.id }, "catch-up fire failed")
+    );
+    await notifyWorkspaceOwner(
+      s.workspaceId,
+      `Scheduled "${s.name}" ran late`,
+      `The system was unavailable at its ${missed.toISOString()} run time, so it just ran now (catch-up).`
+    ).catch(() => undefined);
+  }
+}
+
 export function startLocalScheduler(): void {
   timer = setInterval(() => void tick(), 30_000);
   timer.unref();
   dispatchWatchdog = setInterval(() => void reapStuckDispatches(), 15_000);
   dispatchWatchdog.unref();
+  // Catch up anything missed during downtime, right after boot and periodically.
+  setTimeout(() => void catchUpMissedSchedules(), 5_000).unref();
+  catchUpTimer = setInterval(() => void catchUpMissedSchedules(), 5 * 60_000);
+  catchUpTimer.unref();
   logger.info(
     { triggerDev: config.triggerDevEnabled },
-    "cron scheduler armed (tick: 30s, dispatch watchdog: 15s)"
+    "cron scheduler armed (tick: 30s, dispatch watchdog: 15s, missed-schedule catch-up: 5m)"
   );
 }
 
 export function stopLocalScheduler(): void {
   if (timer) clearInterval(timer);
   if (dispatchWatchdog) clearInterval(dispatchWatchdog);
+  if (catchUpTimer) clearInterval(catchUpTimer);
 }

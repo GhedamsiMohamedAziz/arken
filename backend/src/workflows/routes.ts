@@ -10,18 +10,36 @@ import {
   getWorkflow,
   listWorkflows,
   toPublicWorkflow,
+  updateWorkflow,
 } from "./workflow.service";
 import {
   cancelExecution,
   createExecution,
   getExecution,
   listExecutions,
+  retryExecution,
 } from "./execution.service";
 
 /* ---------- /api/workspaces/:id/workflows ---------- */
 
 export const workspaceWorkflowsRouter = Router();
 workspaceWorkflowsRouter.use(requireAuth);
+
+// C4: optional skip predicate for a step.
+const StepConditionSchema = z
+  .object({
+    source: z.enum(["previous", "input"]),
+    operator: z.enum([
+      "contains",
+      "not_contains",
+      "equals",
+      "not_equals",
+      "is_empty",
+      "is_not_empty",
+    ]),
+    value: z.string().max(2000).optional(),
+  })
+  .nullish();
 
 const CreateWorkflowSchema = z.object({
   name: z.string().trim().min(2).max(80),
@@ -34,6 +52,7 @@ const CreateWorkflowSchema = z.object({
         inputTemplate: z.string().trim().min(1).max(20_000),
         // B6: human-in-the-loop gate. The current UI never sends it — default false.
         requiresApproval: z.boolean().optional().default(false),
+        condition: StepConditionSchema,
       })
     )
     .min(1)
@@ -66,6 +85,34 @@ workflowsRouter.get("/:id", async (req: AuthedRequest, res: Response) => {
   const wf = await getWorkflow(req.auth!.tenantId, String(req.params.id));
   res.json({ workflow: toPublicWorkflow(wf) });
 });
+
+const UpdateWorkflowSchema = z.object({
+  name: z.string().trim().min(2).max(80).optional(),
+  description: z.string().trim().max(500).optional(),
+  steps: z
+    .array(
+      z.object({
+        order: z.number().int().min(1).max(config.WORKFLOW_MAX_STEPS),
+        agentType: z.enum(AgentType),
+        inputTemplate: z.string().trim().min(1).max(20_000),
+        requiresApproval: z.boolean().optional().default(false),
+        condition: StepConditionSchema,
+      })
+    )
+    .min(1)
+    .max(config.WORKFLOW_MAX_STEPS)
+    .optional(),
+});
+
+workflowsRouter.patch(
+  "/:id",
+  requireRole(Role.ADMIN),
+  validateBody(UpdateWorkflowSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const workflow = await updateWorkflow(req.auth!.tenantId, String(req.params.id), req.body);
+    res.json({ workflow });
+  }
+);
 
 workflowsRouter.delete("/:id", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   await deleteWorkflow(req.auth!.tenantId, String(req.params.id));
@@ -119,3 +166,12 @@ workflowExecutionsRouter.get("/:id", async (req: AuthedRequest, res: Response) =
 workflowExecutionsRouter.post("/:id/cancel", async (req: AuthedRequest, res: Response) => {
   res.json({ execution: await cancelExecution(req.auth!.tenantId, String(req.params.id)) });
 });
+
+// Retry a FAILED execution from its failed step (ADMIN+, since it spends runs).
+workflowExecutionsRouter.post(
+  "/:id/retry",
+  requireRole(Role.ADMIN),
+  async (req: AuthedRequest, res: Response) => {
+    res.json({ execution: await retryExecution(req.auth!.tenantId, String(req.params.id)) });
+  }
+);

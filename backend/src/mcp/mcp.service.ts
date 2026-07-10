@@ -18,6 +18,7 @@ import { decryptSecret, encryptSecret } from "./crypto";
 import { providerFor } from "./oauth/github";
 import { TokenSet } from "./oauth/provider";
 import { McpClient, McpToolDef } from "./client";
+import { runProviderAction } from "./tools";
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const REMOTE_TYPES = new Set<MCPServerType>([
@@ -463,9 +464,9 @@ export async function startConnect(
 /** Handles the provider redirect. Returns the frontend URL to redirect to. */
 export async function handleOAuthCallback(code: string, state: string): Promise<string> {
   const success = (name: string) =>
-    `${config.PUBLIC_BASE_URL}/dashboard/mcp?connected=${encodeURIComponent(name)}`;
+    `${config.PUBLIC_BASE_URL}/dashboard/integrations?connected=${encodeURIComponent(name)}`;
   const failure = (reason: string) =>
-    `${config.PUBLIC_BASE_URL}/dashboard/mcp?error=${encodeURIComponent(reason)}`;
+    `${config.PUBLIC_BASE_URL}/dashboard/integrations?error=${encodeURIComponent(reason)}`;
 
   const connection = await prisma.mCPConnection.findFirst({
     where: { oauthState: state, status: MCPConnectionStatus.PENDING_AUTH },
@@ -593,6 +594,118 @@ export async function getAccessToken(server: ServerWithConnection): Promise<stri
 
   refreshFlights.set(connection.id, flight);
   return flight;
+}
+
+/** Maps a flow's `connection: "<ref>"` to the native MCP server type it needs. */
+const CONNECTION_REF_TYPE: Record<string, MCPServerType> = {
+  github: MCPServerType.GITHUB,
+  slack: MCPServerType.SLACK,
+  google: MCPServerType.GOOGLE,
+};
+
+/**
+ * Runs a native app action (e.g. github.create_issue) for a workspace: resolves
+ * its stored token and dispatches to the shared provider executor. Lets the flow
+ * engine execute named app actions without Activepieces. Throws NOT_CONNECTED
+ * when the workspace has no connected account for the provider.
+ */
+export async function runWorkspaceAppAction(
+  tenantId: string,
+  workspaceId: string,
+  provider: string,
+  action: string,
+  inputs: Record<string, unknown>
+): Promise<unknown> {
+  const type = CONNECTION_REF_TYPE[provider.trim().toLowerCase()];
+  if (!type) throw new HttpError(422, "VALIDATION_ERROR", `No native runner for "${provider}".`);
+  const token = await resolveWorkspaceConnectionToken(tenantId, workspaceId, provider);
+  if (!token) {
+    throw new HttpError(409, "NOT_CONNECTED", `No connected "${provider}" account for this workspace.`);
+  }
+  return runProviderAction(type, token, action, inputs);
+}
+
+/**
+ * Resolves a flow's `connection` ref (e.g. "github") to the workspace's stored
+ * bearer token (with refresh), or null when there is no connected account. This
+ * lets the native flow engine authenticate app calls from the SAME per-workspace
+ * credential store the MCP tools use — so imported flows run without Activepieces.
+ */
+export async function resolveWorkspaceConnectionToken(
+  tenantId: string,
+  workspaceId: string,
+  ref: string
+): Promise<string | null> {
+  const type = CONNECTION_REF_TYPE[ref.trim().toLowerCase()];
+  if (!type) return null;
+  const server = await prisma.mCPServer.findFirst({
+    where: { tenantId, workspaceId, type, enabled: true },
+    include: { connection: true },
+  });
+  if (!server || server.connection?.status !== MCPConnectionStatus.CONNECTED) return null;
+  try {
+    return await getAccessToken(server);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Connect a remote MCP server (github/slack/google) directly from a Personal
+ * Access Token / bearer token — no browser OAuth. Stores it in the same
+ * MCPConnection store the OAuth flow uses, so native tools AND native flows
+ * (via resolveWorkspaceConnectionToken) can use it immediately. For GitHub the
+ * token is validated against the API and its scopes captured.
+ */
+export async function connectServerWithToken(
+  tenantId: string,
+  serverId: string,
+  token: string
+): Promise<PublicMCPServer> {
+  const server = await getServer(tenantId, serverId);
+  if (!REMOTE_TYPES.has(server.type)) {
+    throw new HttpError(422, "VALIDATION_ERROR", `"${server.name}" does not use a token connection.`);
+  }
+
+  let scopes: string[] = [];
+  if (server.type === MCPServerType.GITHUB) {
+    const res = await fetch("https://api.github.com/user", {
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github+json",
+        "user-agent": "arken-agent-platform/1.0",
+      },
+    });
+    if (!res.ok) {
+      throw new HttpError(422, "INVALID_TOKEN", `GitHub rejected the token (HTTP ${res.status}).`);
+    }
+    scopes = (res.headers.get("x-oauth-scopes") ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  await prisma.mCPConnection.upsert({
+    where: { mcpServerId: server.id },
+    create: {
+      tenantId,
+      mcpServerId: server.id,
+      status: MCPConnectionStatus.CONNECTED,
+      accessTokenEnc: encryptSecret(token),
+      scopes,
+    },
+    update: {
+      status: MCPConnectionStatus.CONNECTED,
+      accessTokenEnc: encryptSecret(token),
+      refreshTokenEnc: null,
+      expiresAt: null,
+      scopes,
+      codeVerifierEnc: null,
+      oauthState: null,
+      lastError: null,
+    },
+  });
+  return toPublicServer(await getServer(tenantId, serverId));
 }
 
 export async function disconnectServer(tenantId: string, serverId: string): Promise<void> {

@@ -26,3 +26,6 @@ backend/data/
 # Local tool state
 .claude/settings.local.json
 .gbrain-source
+
+# local UI backups
+frontend/public/pixel-agents.bak-*/

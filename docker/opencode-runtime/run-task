@@ -384,6 +384,8 @@ async function runFallbackLoop(task) {
   const toolCalls = [];
   const written = [];         // { path, content } — what the agent actually produced
   let lastThought = "";
+  let stalledRounds = 0;      // consecutive rounds with no actions and not done
+  let stalled = false;        // stopped early because the agent made no progress
 
   for (let round = 1; round <= limits.maxRounds; round++) {
     log(`[agent] round ${round}: calling ${task.agent.model}`);
@@ -443,12 +445,35 @@ async function runFallbackLoop(task) {
       };
     }
 
+    // Stall guard: a round with no actions and done=false makes zero progress.
+    // Real models can get stuck repeating the same thought here and spin all the
+    // way to maxRounds — defeating the flagship's fast-completion promise and
+    // burning cost. Nudge once, then stop on a second consecutive no-progress
+    // round and finalize with whatever the agent has.
+    if (plan.actions.length === 0) {
+      if (++stalledRounds >= 2) {
+        log("[agent] no progress (no actions, not done) for 2 rounds — stopping");
+        stalled = true;
+        break;
+      }
+      messages.push({ role: "assistant", content: resp.text });
+      messages.push({
+        role: "user",
+        content:
+          "You returned no actions and set done=false, which makes no progress. " +
+          "Either include at least one action, or set done=true with a final summary.",
+      });
+      continue;
+    }
+    stalledRounds = 0;
+
     messages.push({ role: "assistant", content: resp.text });
     messages.push({ role: "user", content: `Action results:\n${JSON.stringify(results)}` });
   }
 
-  // Rounds exhausted: if the agent did produce work, treat it as a completion
-  // rather than a hard failure — its output still feeds the next step.
+  // Loop ended without an explicit done (rounds exhausted, or stalled early):
+  // if the agent produced work, treat it as a completion — its output still
+  // feeds the next step.
   if (written.length > 0) {
     return {
       status: "succeeded",
@@ -458,10 +483,15 @@ async function runFallbackLoop(task) {
       toolCalls,
     };
   }
+  // No work produced: fail loudly (don't report phantom success) but surface the
+  // agent's last reasoning so the failure is diagnosable, and name the cause.
+  const reason = stalled
+    ? "Agent stopped making progress (no actions for 2 consecutive rounds)."
+    : `Agent did not finish within ${limits.maxRounds} rounds.`;
   return {
     status: "failed",
     output: null,
-    error: `Agent did not finish within ${limits.maxRounds} rounds.`,
+    error: lastThought ? `${reason} Last reasoning: ${lastThought.slice(0, 300)}` : reason,
     usage,
     toolCalls,
   };

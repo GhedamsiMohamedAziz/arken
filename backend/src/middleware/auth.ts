@@ -14,6 +14,8 @@ export interface AuthedRequest extends Request {
 }
 
 const JWT_EXPIRES_IN = "7d";
+const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // matches JWT_EXPIRES_IN
+export const SESSION_COOKIE = "session";
 
 export function signToken(user: Pick<User, "id" | "tenantId" | "role">): string {
   return jwt.sign({ tenantId: user.tenantId, role: user.role }, config.JWT_SECRET, {
@@ -22,13 +24,38 @@ export function signToken(user: Pick<User, "id" | "tenantId" | "role">): string 
   });
 }
 
+/** Cookie attributes shared by set + clear (must match for clearCookie to work). */
+function sessionCookieOptions() {
+  return {
+    httpOnly: true,
+    secure: !config.isDev, // HTTPS-only in production; plain http in dev
+    sameSite: "lax" as const,
+    path: "/",
+  };
+}
+
+/** Issues the httpOnly session cookie carrying the JWT (7d, matches the token). */
+export function setSessionCookie(res: Response, token: string): void {
+  res.cookie(SESSION_COOKIE, token, { ...sessionCookieOptions(), maxAge: SESSION_MAX_AGE_MS });
+}
+
+/** Clears the session cookie (logout / account deletion). */
+export function clearSessionCookie(res: Response): void {
+  res.clearCookie(SESSION_COOKIE, sessionCookieOptions());
+}
+
 /**
- * Verifies the Bearer JWT and populates req.auth = { userId, tenantId, role }.
- * tenantId is ONLY ever read from the verified token — never from the request.
+ * Verifies the session JWT and populates req.auth = { userId, tenantId, role }.
+ * The token is read from the httpOnly `session` cookie first, then the
+ * `Authorization: Bearer` header (legacy clients / API callers). tenantId is
+ * ONLY ever read from the verified token — never from the request.
  */
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const header = req.headers.authorization;
-  const token = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
+  const bearer = header?.startsWith("Bearer ") ? header.slice(7) : undefined;
+  const cookieToken =
+    typeof req.cookies?.[SESSION_COOKIE] === "string" ? req.cookies[SESSION_COOKIE] : undefined;
+  const token = cookieToken ?? bearer;
   if (!token) {
     res.status(401).json({
       error: { code: "UNAUTHORIZED", message: "Authentication required." },
@@ -50,6 +77,9 @@ export function requireAuth(req: AuthedRequest, res: Response, next: NextFunctio
       tenantId: payload.tenantId,
       role: payload.role as Role,
     };
+    // Transparent upgrade: a legacy client authenticating via Bearer with no
+    // session cookie gets one set, so it can stop storing the token in JS.
+    if (!cookieToken && bearer) setSessionCookie(res, bearer);
     next();
   } catch {
     res.status(401).json({

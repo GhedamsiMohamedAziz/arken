@@ -35,6 +35,8 @@ export interface PublicUser {
   role: Role;
   tenantId: string;
   isPlatformAdmin: boolean;
+  emailVerifiedAt: string | null;
+  pendingEmail: string | null;
 }
 
 export function toPublicUser(user: User): PublicUser {
@@ -54,6 +56,8 @@ export function toPublicUser(user: User): PublicUser {
     role: user.role,
     tenantId: user.tenantId,
     isPlatformAdmin: config.platformAdminEmails.includes(user.email.toLowerCase()),
+    emailVerifiedAt: user.emailVerifiedAt ? user.emailVerifiedAt.toISOString() : null,
+    pendingEmail: user.pendingEmail,
   };
 }
 
@@ -85,8 +89,15 @@ export async function registerUser(input: {
   const slug = `${slugify(orgName)}-${randomUUID().slice(0, 6)}`;
   const passwordHash = await bcrypt.hash(input.password, 10);
 
-  return prisma.$transaction(async (tx) => {
+  const user = await prisma.$transaction(async (tx) => {
     const tenant = await tx.tenant.create({ data: { name: orgName, slug } });
+    // Provision an explicit FREE Subscription so quota enforcement reads a real
+    // plan row instead of falling back to an invisible `?? "FREE"`. This row is
+    // also what the Stripe webhook updates on checkout, so a paying signup has
+    // something to upgrade rather than a missing record.
+    await tx.subscription.create({
+      data: { tenantId: tenant.id, plan: "FREE", status: "ACTIVE", currentPeriodStart: new Date() },
+    });
     return tx.user.create({
       data: {
         tenantId: tenant.id,
@@ -112,6 +123,17 @@ export async function registerUser(input: {
       },
     });
   });
+
+  // Brand-new tenant owner: send a signup verification link. Invite-accept
+  // users are not created here (accepting an invite already proves ownership).
+  // The account exists regardless of email delivery — never fail signup on it.
+  try {
+    await sendSignupVerificationEmail(user);
+  } catch (err) {
+    logger.warn({ err, userId: user.id }, "signup verification email failed");
+  }
+
+  return user;
 }
 
 export async function loginUser(email: string, password: string): Promise<User> {
@@ -138,23 +160,43 @@ export async function updateProfile(
   fields: { name?: string; email?: string; title?: string; bio?: string }
 ): Promise<User> {
   const user = await getUser(userId, tenantId);
+
+  // An email change is NOT applied to the live account here. Instead it is
+  // parked on pendingEmail and only swapped in once the new address confirms
+  // ownership via verifyEmailChange(). Name/title/bio apply immediately.
+  let pendingEmailChange: string | null = null;
   if (fields.email !== undefined) {
     const email = fields.email.trim().toLowerCase();
-    const existing = await prisma.user.findUnique({ where: { email } });
-    if (existing && existing.id !== user.id) {
-      throw new HttpError(409, "EMAIL_TAKEN", "An account with this email already exists.");
+    if (email !== user.email) {
+      const existing = await prisma.user.findUnique({ where: { email } });
+      if (existing && existing.id !== user.id) {
+        throw new HttpError(409, "EMAIL_TAKEN", "An account with this email already exists.");
+      }
+      pendingEmailChange = email;
     }
-    fields.email = email;
   }
-  return prisma.user.update({
+
+  const updated = await prisma.user.update({
     where: { id: user.id },
     data: {
       ...(fields.name !== undefined ? { name: fields.name.trim() } : {}),
-      ...(fields.email !== undefined ? { email: fields.email } : {}),
       ...(fields.title !== undefined ? { title: fields.title.trim() } : {}),
       ...(fields.bio !== undefined ? { bio: fields.bio.trim() } : {}),
+      ...(pendingEmailChange ? { pendingEmail: pendingEmailChange } : {}),
     },
   });
+
+  // Confirmation goes to the NEW address; a delivery failure must not undo the
+  // (already-applied) name/title/bio changes.
+  if (pendingEmailChange) {
+    try {
+      await sendEmailChangeConfirmationEmail(updated, pendingEmailChange);
+    } catch (err) {
+      logger.warn({ err, userId: updated.id }, "email-change confirmation email failed");
+    }
+  }
+
+  return updated;
 }
 
 export async function updatePreferences(
@@ -259,6 +301,145 @@ export async function findUserByEmail(email: string): Promise<User | null> {
   return prisma.user.findUnique({ where: { email: email.trim().toLowerCase() } });
 }
 
+/* ---------- Email verification (signup + email-change confirmation) ----------
+ * One-time DB-persisted tokens (24 h). Only the sha256 hash is stored (same
+ * shape as PasswordResetToken). newEmail=null => a signup-verification token;
+ * newEmail=<addr> => an email-change confirmation token. Email failures are
+ * logged by the caller, never allowed to break the triggering action. */
+
+const EMAIL_VERIFICATION_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+
+const INVALID_VERIFICATION_TOKEN = "This verification link is invalid or has expired.";
+
+async function createEmailVerificationToken(
+  userId: string,
+  newEmail: string | null
+): Promise<string> {
+  const token = randomBytes(32).toString("hex");
+  await prisma.emailVerificationToken.create({
+    data: {
+      userId,
+      tokenHash: sha256(token),
+      newEmail,
+      expiresAt: new Date(Date.now() + EMAIL_VERIFICATION_TOKEN_TTL_MS),
+    },
+  });
+  return token;
+}
+
+async function sendSignupVerificationEmail(user: User): Promise<void> {
+  const token = await createEmailVerificationToken(user.id, null);
+  const link = `${config.PUBLIC_BASE_URL.replace(/\/$/, "")}/verify-email?token=${token}`;
+  await sendEmail({
+    to: user.email,
+    subject: "Verify your Arken email",
+    html: `<p>Hi ${user.name.split(" ")[0]},</p>
+<p>Welcome to Arken. Confirm this email address to finish setting up your account. This link expires in 24 hours:</p>
+<p><a href="${link}">${link}</a></p>
+<p>If you didn't create an Arken account, you can safely ignore this email.</p>`,
+  });
+}
+
+async function sendEmailChangeConfirmationEmail(user: User, newEmail: string): Promise<void> {
+  const token = await createEmailVerificationToken(user.id, newEmail);
+  const link = `${config.PUBLIC_BASE_URL.replace(/\/$/, "")}/verify-email-change?token=${token}`;
+  await sendEmail({
+    to: newEmail,
+    subject: "Confirm your new Arken email",
+    html: `<p>Hi ${user.name.split(" ")[0]},</p>
+<p>Confirm this address to make it the email for your Arken account. This link expires in 24 hours:</p>
+<p><a href="${link}">${link}</a></p>
+<p>If you didn't request this change, you can safely ignore this email — your current email stays in place.</p>`,
+  });
+}
+
+/** Re-send a signup verification link for the current (unverified) user. No-op
+ * once the account is already verified. */
+export async function resendVerification(userId: string, tenantId: string): Promise<void> {
+  const user = await getUser(userId, tenantId);
+  if (user.emailVerifiedAt) return;
+  await sendSignupVerificationEmail(user);
+}
+
+/** Signup verification: stamps emailVerifiedAt and burns the token. */
+export async function verifyEmail(token: string): Promise<User> {
+  const entry = await prisma.emailVerificationToken.findUnique({
+    where: { tokenHash: sha256(token) },
+  });
+  // A signup token has newEmail === null; reject email-change tokens here.
+  if (
+    !entry ||
+    entry.usedAt !== null ||
+    entry.expiresAt <= new Date() ||
+    entry.newEmail !== null
+  ) {
+    throw new HttpError(400, "INVALID_VERIFICATION_TOKEN", INVALID_VERIFICATION_TOKEN);
+  }
+  const claimed = await prisma.emailVerificationToken.updateMany({
+    where: { id: entry.id, usedAt: null },
+    data: { usedAt: new Date() },
+  });
+  if (claimed.count === 0) {
+    throw new HttpError(400, "INVALID_VERIFICATION_TOKEN", INVALID_VERIFICATION_TOKEN);
+  }
+  return prisma.user.update({
+    where: { id: entry.userId },
+    data: { emailVerifiedAt: new Date() },
+  });
+}
+
+/** Email-change confirmation: applies pendingEmail -> email (honoring the
+ * unique constraint), clears pendingEmail, and burns the token. */
+export async function verifyEmailChange(token: string): Promise<User> {
+  const entry = await prisma.emailVerificationToken.findUnique({
+    where: { tokenHash: sha256(token) },
+  });
+  // An email-change token carries the target address in newEmail.
+  if (
+    !entry ||
+    entry.usedAt !== null ||
+    entry.expiresAt <= new Date() ||
+    entry.newEmail === null
+  ) {
+    throw new HttpError(400, "INVALID_VERIFICATION_TOKEN", INVALID_VERIFICATION_TOKEN);
+  }
+  // The address may have been claimed by someone else since the change was
+  // requested — check before burning the token so the user can retry.
+  const existing = await prisma.user.findUnique({ where: { email: entry.newEmail } });
+  if (existing && existing.id !== entry.userId) {
+    throw new HttpError(409, "EMAIL_TAKEN", "That email address is already in use by another account.");
+  }
+  const claimed = await prisma.emailVerificationToken.updateMany({
+    where: { id: entry.id, usedAt: null },
+    data: { usedAt: new Date() },
+  });
+  if (claimed.count === 0) {
+    throw new HttpError(400, "INVALID_VERIFICATION_TOKEN", INVALID_VERIFICATION_TOKEN);
+  }
+  try {
+    return await prisma.user.update({
+      where: { id: entry.userId },
+      data: { email: entry.newEmail, pendingEmail: null, emailVerifiedAt: new Date() },
+    });
+  } catch (err) {
+    // Lost a race for the same address (unique constraint).
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      throw new HttpError(409, "EMAIL_TAKEN", "That email address is already in use by another account.");
+    }
+    throw err;
+  }
+}
+
+/** Run gate: when EMAIL_VERIFICATION_ENFORCED is on, a tenant may only run
+ * agents once its OWNER's email is verified. No-op by default. */
+export async function assertTenantVerified(tenantId: string): Promise<void> {
+  if (!config.EMAIL_VERIFICATION_ENFORCED) return;
+  const owner = await prisma.user.findFirst({ where: { tenantId, role: Role.OWNER } });
+  if (owner && owner.emailVerifiedAt === null) {
+    throw new HttpError(403, "EMAIL_NOT_VERIFIED", "Verify your email before running agents.");
+  }
+}
+
 /* ---------- Profile images ---------- */
 
 export function deleteUploadFile(url: string | undefined): void {
@@ -285,6 +466,25 @@ export async function setUserImage(
 
 export async function deleteAccount(userId: string, tenantId: string): Promise<void> {
   const user = await getUser(userId, tenantId);
+
+  // A tenant with members must keep an OWNER: the last OWNER deleting their
+  // own account would orphan the org, its members and any billing. Same
+  // invariant as assertNotLastOwner in invitation.service (which guards the
+  // remove-member path before calling this function).
+  const memberCount = await prisma.user.count({ where: { tenantId } });
+  if (user.role === Role.OWNER && memberCount > 1) {
+    const otherOwners = await prisma.user.count({
+      where: { tenantId, role: Role.OWNER, id: { not: user.id } },
+    });
+    if (otherOwners === 0) {
+      throw new HttpError(
+        400,
+        "LAST_OWNER",
+        "Transfer ownership before deleting your account — your organization has other members."
+      );
+    }
+  }
+
   deleteUploadFile(user.avatarUrl);
   deleteUploadFile(user.coverUrl);
 
@@ -302,4 +502,48 @@ export async function deleteAccount(userId: string, tenantId: string): Promise<v
   }
   await prisma.workspace.deleteMany({ where: { tenantId, userId: user.id } });
   await prisma.user.delete({ where: { id: user.id } });
+
+  // The user was the tenant's only member: nothing in the schema cascades
+  // from the last user to the tenant, so clean it up here (best-effort — the
+  // account itself is already gone, a cleanup failure must not fail the request).
+  if (memberCount === 1) {
+    await cleanupEmptyTenant(tenantId);
+  }
+}
+
+/**
+ * Removes a now-empty tenant and its per-tenant resources. Subscription,
+ * UsageRecord and Invitation rows cascade with the tenant; the automation
+ * engine instance (TenantActivepieces) has no FK and is torn down explicitly.
+ * If the tenant still has a live Stripe subscription we keep the row — Stripe
+ * webhooks must stay resolvable and there is no cancellation helper yet.
+ */
+async function cleanupEmptyTenant(tenantId: string): Promise<void> {
+  try {
+    const subscription = await prisma.subscription.findUnique({ where: { tenantId } });
+    if (subscription?.stripeSubscriptionId) {
+      logger.warn(
+        { tenantId, stripeSubscriptionId: subscription.stripeSubscriptionId },
+        "tenant kept after last member deleted: live Stripe subscription needs manual cleanup"
+      );
+      return;
+    }
+
+    const ap = await prisma.tenantActivepieces.findUnique({ where: { tenantId } });
+    if (ap) {
+      if (ap.containerId) {
+        await removeContainer(ap.containerId).catch((err) =>
+          logger.warn({ err, tenantId }, "automation engine container cleanup failed")
+        );
+      }
+      if (ap.volumeName) {
+        await removeVolume(ap.volumeName).catch(() => undefined);
+      }
+      await prisma.tenantActivepieces.delete({ where: { id: ap.id } });
+    }
+
+    await prisma.tenant.delete({ where: { id: tenantId } });
+  } catch (err) {
+    logger.warn({ err, tenantId }, "tenant cleanup after last member deletion failed");
+  }
 }

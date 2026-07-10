@@ -13,6 +13,17 @@ const nextConfig: NextConfig = {
       },
     ];
   },
+  async redirects() {
+    return [
+      // Legacy route: the Integrations page lived at /dashboard/mcp (old OAuth
+      // callbacks and bookmarks still point there). Query params pass through.
+      {
+        source: "/dashboard/mcp",
+        destination: "/dashboard/integrations",
+        permanent: false,
+      },
+    ];
+  },
 };
 
 export default nextConfig;

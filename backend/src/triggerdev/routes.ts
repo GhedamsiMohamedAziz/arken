@@ -1,6 +1,6 @@
 import { Router, Request, Response } from "express";
 import { randomBytes } from "crypto";
-import { Prisma, Role, TriggerType } from "@prisma/client";
+import { HookProvider, Prisma, Role, TriggerType } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../prisma";
 import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
@@ -11,6 +11,12 @@ import { getWorkflow } from "../workflows/workflow.service";
 import { isValidCron } from "./cron";
 import { enqueueTrigger } from "./client";
 import { syncScheduleWithTriggerDev } from "./scheduler";
+import {
+  slackUrlChallenge,
+  summarizeWebhookEvent,
+  verifyWebhookSignature,
+} from "./webhook-verify";
+import { runFlowNow } from "../marketplace/service";
 
 /* ---------- Tenant-scoped management: /api/workspaces/:id/... ---------- */
 
@@ -24,10 +30,35 @@ const CreateHookSchema = z
     workflowId: z.string().min(1).optional(),
     source: z.enum(TriggerType),
     inputTemplate: z.string().trim().min(1).max(20_000).default("{{payload}}"),
+    // Optional signing secret — when set, incoming deliveries must carry a valid
+    // provider signature (GitHub HMAC, Slack v0, or generic X-Hook-Signature).
+    secret: z.string().min(8).max(256).optional(),
   })
   .refine((v) => Boolean(v.agentId) !== Boolean(v.workflowId), {
     message: "Provide exactly one target: agentId OR workflowId.",
   });
+
+/** Never expose the signing secret in responses — surface only whether one is set. */
+function toPublicHook<T extends { secret: string | null }>(
+  hook: T,
+): Omit<T, "secret"> & { hasSecret: boolean } {
+  const { secret, ...rest } = hook;
+  return { ...rest, hasSecret: secret !== null && secret !== "" };
+}
+
+/** The signature scheme follows the trigger source; everything else is generic. */
+function providerForSource(source: TriggerType): HookProvider {
+  switch (source) {
+    case TriggerType.GITHUB:
+      return HookProvider.GITHUB;
+    case TriggerType.SLACK:
+      return HookProvider.SLACK;
+    case TriggerType.GMAIL:
+      return HookProvider.GMAIL;
+    default:
+      return HookProvider.GENERIC;
+  }
+}
 
 workspaceTriggersRouter.post(
   "/:id/hooks",
@@ -46,11 +77,13 @@ workspaceTriggersRouter.post(
           workflowId: req.body.workflowId ?? null,
           name: req.body.name,
           source: req.body.source,
+          provider: providerForSource(req.body.source),
+          secret: req.body.secret ?? null,
           inputTemplate: req.body.inputTemplate,
           token: `wht_${randomBytes(24).toString("base64url")}`,
         },
       });
-      res.status(201).json({ hook });
+      res.status(201).json({ hook: toPublicHook(hook) });
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
         throw new HttpError(409, "NAME_TAKEN", "A hook with this name already exists.");
@@ -66,7 +99,7 @@ workspaceTriggersRouter.get("/:id/hooks", async (req: AuthedRequest, res: Respon
     where: { tenantId: req.auth!.tenantId, workspaceId: String(req.params.id) },
     orderBy: { createdAt: "asc" },
   });
-  res.json({ hooks });
+  res.json({ hooks: hooks.map(toPublicHook) });
 });
 
 const CreateScheduleSchema = z
@@ -75,11 +108,23 @@ const CreateScheduleSchema = z
     agentId: z.string().min(1).optional(),
     workflowId: z.string().min(1).optional(),
     cron: z.string().trim().min(9).max(50),
+    timezone: z.string().trim().min(1).max(64).default("UTC"),
     input: z.string().trim().min(1).max(20_000),
   })
   .refine((v) => Boolean(v.agentId) !== Boolean(v.workflowId), {
     message: "Provide exactly one target: agentId OR workflowId.",
   });
+
+/** True when `tz` is an IANA zone the runtime recognizes (e.g. "America/New_York"). */
+function isValidTimeZone(tz: string): boolean {
+  try {
+    // Throws RangeError for unknown zones.
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** The target (agent or workflow) must exist and belong to this workspace. */
 async function assertTarget(
@@ -113,6 +158,10 @@ workspaceTriggersRouter.post(
     if (!isValidCron(req.body.cron)) {
       throw new HttpError(422, "VALIDATION_ERROR", "Invalid cron expression (5 fields).");
     }
+    const timezone = req.body.timezone ?? "UTC";
+    if (!isValidTimeZone(timezone)) {
+      throw new HttpError(422, "VALIDATION_ERROR", "Unknown timezone (expected an IANA zone).");
+    }
     try {
       const schedule = await prisma.triggerSchedule.create({
         data: {
@@ -122,6 +171,7 @@ workspaceTriggersRouter.post(
           workflowId: req.body.workflowId ?? null,
           name: req.body.name,
           cron: req.body.cron,
+          timezone,
           input: req.body.input,
         },
       });
@@ -198,40 +248,123 @@ triggerResourcesRouter.delete("/hooks/:id", requireRole(Role.ADMIN), async (req:
   res.json({ message: "Hook deleted." });
 });
 
-const EnabledSchema = z.object({ enabled: z.boolean() });
+// Update schemas widen the legacy enabled-only PATCH: every field is optional,
+// so `{ enabled }` bodies keep working while the edit UI can send more.
+const UpdateHookSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    name: z.string().trim().min(2).max(50).optional(),
+    source: z.enum(TriggerType).optional(),
+    agentId: z.string().min(1).optional(),
+    workflowId: z.string().min(1).optional(),
+    inputTemplate: z.string().trim().min(1).max(20_000).optional(),
+    // string sets/rotates the signing secret; null clears it (disables verification).
+    secret: z.string().min(8).max(256).nullable().optional(),
+  })
+  .refine((v) => !(v.agentId && v.workflowId), {
+    message: "Provide exactly one target: agentId OR workflowId.",
+  });
+
+const UpdateScheduleSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    name: z.string().trim().min(2).max(50).optional(),
+    cron: z.string().trim().min(9).max(50).optional(),
+    timezone: z.string().trim().min(1).max(64).optional(),
+    agentId: z.string().min(1).optional(),
+    workflowId: z.string().min(1).optional(),
+    input: z.string().trim().min(1).max(20_000).optional(),
+  })
+  .refine((v) => !(v.agentId && v.workflowId), {
+    message: "Provide exactly one target: agentId OR workflowId.",
+  });
 
 triggerResourcesRouter.patch(
   "/hooks/:id",
   requireRole(Role.ADMIN),
-  validateBody(EnabledSchema),
+  validateBody(UpdateHookSchema),
   async (req: AuthedRequest, res: Response) => {
     const hook = await prisma.triggerHook.findFirst({
       where: { id: String(req.params.id), tenantId: req.auth!.tenantId },
     });
     if (!hook) throw notFound();
-    const updated = await prisma.triggerHook.update({
-      where: { id: hook.id },
-      data: { enabled: req.body.enabled },
-    });
-    res.json({ hook: updated });
+
+    const data: Prisma.TriggerHookUpdateInput = {};
+    if (req.body.enabled !== undefined) data.enabled = req.body.enabled;
+    if (req.body.name !== undefined) data.name = req.body.name;
+    if (req.body.source !== undefined) {
+      // Provider (signature scheme) follows the source, so keep them in lockstep.
+      data.source = req.body.source;
+      data.provider = providerForSource(req.body.source);
+    }
+    if (req.body.secret !== undefined) data.secret = req.body.secret; // null clears it
+    if (req.body.inputTemplate !== undefined) data.inputTemplate = req.body.inputTemplate;
+    // Switching the target nulls out the other side so exactly one stays set.
+    if (req.body.agentId !== undefined) {
+      await assertTarget(hook.tenantId, hook.workspaceId, req.body.agentId, undefined);
+      data.agentId = req.body.agentId;
+      data.workflowId = null;
+    } else if (req.body.workflowId !== undefined) {
+      await assertTarget(hook.tenantId, hook.workspaceId, undefined, req.body.workflowId);
+      data.workflowId = req.body.workflowId;
+      data.agentId = null;
+    }
+
+    try {
+      const updated = await prisma.triggerHook.update({ where: { id: hook.id }, data });
+      res.json({ hook: toPublicHook(updated) });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+        throw new HttpError(409, "NAME_TAKEN", "A hook with this name already exists.");
+      }
+      throw err;
+    }
   }
 );
 
 triggerResourcesRouter.patch(
   "/schedules/:id",
   requireRole(Role.ADMIN),
-  validateBody(EnabledSchema),
+  validateBody(UpdateScheduleSchema),
   async (req: AuthedRequest, res: Response) => {
     const schedule = await prisma.triggerSchedule.findFirst({
       where: { id: String(req.params.id), tenantId: req.auth!.tenantId },
     });
     if (!schedule) throw notFound();
-    const updated = await prisma.triggerSchedule.update({
-      where: { id: schedule.id },
-      data: { enabled: req.body.enabled },
-    });
-    await syncScheduleWithTriggerDev(schedule.id);
-    res.json({ schedule: updated });
+
+    if (req.body.cron !== undefined && !isValidCron(req.body.cron)) {
+      throw new HttpError(422, "VALIDATION_ERROR", "Invalid cron expression (5 fields).");
+    }
+    if (req.body.timezone !== undefined && !isValidTimeZone(req.body.timezone)) {
+      throw new HttpError(422, "VALIDATION_ERROR", "Unknown timezone (expected an IANA zone).");
+    }
+
+    const data: Prisma.TriggerScheduleUpdateInput = {};
+    if (req.body.enabled !== undefined) data.enabled = req.body.enabled;
+    if (req.body.name !== undefined) data.name = req.body.name;
+    if (req.body.cron !== undefined) data.cron = req.body.cron;
+    if (req.body.timezone !== undefined) data.timezone = req.body.timezone;
+    if (req.body.input !== undefined) data.input = req.body.input;
+    if (req.body.agentId !== undefined) {
+      await assertTarget(schedule.tenantId, schedule.workspaceId, req.body.agentId, undefined);
+      data.agentId = req.body.agentId;
+      data.workflowId = null;
+    } else if (req.body.workflowId !== undefined) {
+      await assertTarget(schedule.tenantId, schedule.workspaceId, undefined, req.body.workflowId);
+      data.workflowId = req.body.workflowId;
+      data.agentId = null;
+    }
+
+    try {
+      const updated = await prisma.triggerSchedule.update({ where: { id: schedule.id }, data });
+      await syncScheduleWithTriggerDev(schedule.id);
+      res.json({ schedule: updated });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+        throw new HttpError(409, "NAME_TAKEN", "A schedule with this name already exists.");
+      }
+      throw err;
+    }
   }
 );
 
@@ -274,13 +407,44 @@ hookIngressRouter.post("/:token", async (req: Request, res: Response) => {
   });
   if (!hook || !hook.enabled) throw notFound();
 
+  // Slack registers its Events API URL with a one-off challenge — echo it back
+  // (no signature required, nothing to enqueue).
+  const challenge = slackUrlChallenge(hook.provider, req.body);
+  if (challenge) {
+    res.json({ challenge });
+    return;
+  }
+
+  // Authenticity: when the hook has a secret, require a valid provider signature
+  // over the exact bytes received.
+  const rawBody =
+    (req as Request & { rawBody?: Buffer }).rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}));
+  const verdict = verifyWebhookSignature(hook.provider, hook.secret, rawBody, req.headers);
+  if (!verdict.ok) {
+    res.status(401).json({
+      error: { code: "INVALID_SIGNATURE", message: "Webhook signature verification failed." },
+    });
+    return;
+  }
+
+  // Distill the (often huge) provider payload into a compact, agent-facing summary.
+  const { eventLabel, summary } = summarizeWebhookEvent(hook.provider, req.headers, req.body);
+  const baseSource = `${hook.source.toLowerCase()}:${hook.name}`;
+
+  // A hook installed from the marketplace runs a native Flow via the engine.
+  if (hook.flowId) {
+    const flowRun = await runFlowNow(hook.tenantId, hook.flowId, summary);
+    res.status(202).json({ flowRunId: flowRun.id, status: flowRun.status });
+    return;
+  }
+
   const triggerRun = await enqueueTrigger({
     tenantId: hook.tenantId,
     workspaceId: hook.workspaceId,
     agentId: hook.agentId ?? undefined,
     triggerType: hook.source,
-    source: `${hook.source.toLowerCase()}:${hook.name}`,
-    payload: req.body,
+    source: eventLabel ? `${baseSource}:${eventLabel}` : baseSource,
+    payload: summary,
     hookId: hook.id,
   });
 

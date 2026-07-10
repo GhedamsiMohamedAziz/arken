@@ -4,6 +4,7 @@ import { z } from "zod";
 import { AuthedRequest, requireAuth, requireRole } from "../middleware/auth";
 import { validateBody } from "../middleware/error";
 import {
+  connectServerWithToken,
   createServer,
   deleteServer,
   discoverServerTools,
@@ -13,6 +14,8 @@ import {
   setServerEnabled,
   startConnect,
 } from "./mcp.service";
+
+const ConnectTokenSchema = z.object({ token: z.string().trim().min(1).max(500) });
 
 /* ---------- /api/workspaces/:id/mcp-servers ---------- */
 
@@ -77,6 +80,16 @@ mcpServersRouter.patch(
 mcpServersRouter.post("/:id/connect", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
   res.json(await startConnect(req.auth!.tenantId, String(req.params.id)));
 });
+
+// Connect with a Personal Access Token / bearer token (no browser OAuth).
+mcpServersRouter.post(
+  "/:id/connect-token",
+  requireRole(Role.ADMIN),
+  validateBody(ConnectTokenSchema),
+  async (req: AuthedRequest, res: Response) => {
+    res.json({ server: await connectServerWithToken(req.auth!.tenantId, String(req.params.id), req.body.token) });
+  }
+);
 
 // Discover tools from an MCP-transport HTTP server (config.mcp === true).
 mcpServersRouter.post("/:id/discover", requireRole(Role.ADMIN), async (req: AuthedRequest, res: Response) => {
