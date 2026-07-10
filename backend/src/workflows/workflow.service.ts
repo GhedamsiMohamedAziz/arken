@@ -13,12 +13,29 @@ import { getWorkspace } from "../services/workspace.service";
 import { AGENT_TEMPLATES } from "../agents/templates";
 import { findUnknownPlaceholders } from "./template";
 
+export type StepOperator =
+  | "contains"
+  | "not_contains"
+  | "equals"
+  | "not_equals"
+  | "is_empty"
+  | "is_not_empty";
+
+/** C4: skip predicate for a workflow step. */
+export interface StepCondition {
+  source: "previous" | "input";
+  operator: StepOperator;
+  value?: string;
+}
+
 export interface StepInput {
   order: number;
   agentType: AgentType;
   inputTemplate: string;
   /** B6: pause the execution on this step until an ADMIN+ approves. */
   requiresApproval?: boolean;
+  /** C4: only run this step when the predicate holds; else skip it. */
+  condition?: StepCondition | null;
 }
 
 export interface PublicWorkflow {
@@ -32,6 +49,7 @@ export interface PublicWorkflow {
     agentType: AgentType;
     inputTemplate: string;
     requiresApproval: boolean;
+    condition: StepCondition | null;
   }>;
 }
 
@@ -51,6 +69,7 @@ export function toPublicWorkflow(wf: WorkflowWithSteps): PublicWorkflow {
         agentType: s.agentType,
         inputTemplate: s.inputTemplate,
         requiresApproval: s.requiresApproval,
+        condition: (s.condition as StepCondition | null) ?? null,
       })),
   };
 }
@@ -109,6 +128,7 @@ export async function createWorkflow(
             agentType: s.agentType,
             inputTemplate: s.inputTemplate,
             requiresApproval: s.requiresApproval ?? false,
+            condition: s.condition ? (s.condition as unknown as Prisma.InputJsonValue) : Prisma.JsonNull,
           })),
         },
       },
@@ -199,6 +219,7 @@ export async function updateWorkflow(
             agentType: s.agentType,
             inputTemplate: s.inputTemplate,
             requiresApproval: s.requiresApproval ?? false,
+            condition: s.condition ? (s.condition as unknown as Prisma.InputJsonValue) : Prisma.JsonNull,
           })),
         });
       }

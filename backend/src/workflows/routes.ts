@@ -25,6 +25,22 @@ import {
 export const workspaceWorkflowsRouter = Router();
 workspaceWorkflowsRouter.use(requireAuth);
 
+// C4: optional skip predicate for a step.
+const StepConditionSchema = z
+  .object({
+    source: z.enum(["previous", "input"]),
+    operator: z.enum([
+      "contains",
+      "not_contains",
+      "equals",
+      "not_equals",
+      "is_empty",
+      "is_not_empty",
+    ]),
+    value: z.string().max(2000).optional(),
+  })
+  .nullish();
+
 const CreateWorkflowSchema = z.object({
   name: z.string().trim().min(2).max(80),
   description: z.string().trim().max(500).optional(),
@@ -36,6 +52,7 @@ const CreateWorkflowSchema = z.object({
         inputTemplate: z.string().trim().min(1).max(20_000),
         // B6: human-in-the-loop gate. The current UI never sends it — default false.
         requiresApproval: z.boolean().optional().default(false),
+        condition: StepConditionSchema,
       })
     )
     .min(1)
@@ -79,6 +96,7 @@ const UpdateWorkflowSchema = z.object({
         agentType: z.enum(AgentType),
         inputTemplate: z.string().trim().min(1).max(20_000),
         requiresApproval: z.boolean().optional().default(false),
+        condition: StepConditionSchema,
       })
     )
     .min(1)

@@ -62,6 +62,7 @@ import { StatusBadge, formatCost, formatRelative } from '@/components/status-bad
 import {
   phase2Api,
   platformApi,
+  type StepCondition,
   type Workflow,
   type WorkflowExecution,
   type Workspace,
@@ -75,7 +76,18 @@ interface DraftStep {
   inputTemplate: string
   /** Preserved through edits (no UI control yet); new steps default false. */
   requiresApproval?: boolean
+  /** C4: only run this step when the predicate holds; else skip it. */
+  condition?: StepCondition | null
 }
+
+const CONDITION_OPS: { value: StepCondition['operator']; label: string; needsValue: boolean }[] = [
+  { value: 'contains', label: 'contains', needsValue: true },
+  { value: 'not_contains', label: 'does not contain', needsValue: true },
+  { value: 'equals', label: 'equals', needsValue: true },
+  { value: 'not_equals', label: 'does not equal', needsValue: true },
+  { value: 'is_not_empty', label: 'is not empty', needsValue: false },
+  { value: 'is_empty', label: 'is empty', needsValue: false },
+]
 
 function WorkflowsPageInner() {
   const router = useRouter()
@@ -199,6 +211,7 @@ function WorkflowsPageInner() {
           agentType: s.agentType as DraftStep['agentType'],
           inputTemplate: s.inputTemplate,
           requiresApproval: s.requiresApproval,
+          condition: s.condition ?? null,
         })),
     )
     setCreateError(null)
@@ -217,6 +230,7 @@ function WorkflowsPageInner() {
         agentType: s.agentType,
         inputTemplate: s.inputTemplate,
         requiresApproval: s.requiresApproval,
+        condition: s.condition ?? null,
       })),
     }
     try {
@@ -619,6 +633,100 @@ function WorkflowsPageInner() {
                       placeholder="Step input — use {{input}} and {{previous.output}}"
                       required
                     />
+                    {step.condition ? (
+                      <div className="bg-muted/30 flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-2">
+                        <span className="text-muted-foreground shrink-0 text-xs font-medium">Only run if</span>
+                        <Select
+                          value={step.condition.source}
+                          onValueChange={(v) =>
+                            setSteps((prev) =>
+                              prev.map((s, j) =>
+                                j === i && s.condition
+                                  ? { ...s, condition: { ...s.condition, source: v as StepCondition['source'] } }
+                                  : s,
+                              ),
+                            )
+                          }
+                        >
+                          <SelectTrigger className="h-8 w-40 text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="previous">previous output</SelectItem>
+                            <SelectItem value="input">workflow input</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <Select
+                          value={step.condition.operator}
+                          onValueChange={(v) =>
+                            setSteps((prev) =>
+                              prev.map((s, j) =>
+                                j === i && s.condition
+                                  ? { ...s, condition: { ...s.condition, operator: v as StepCondition['operator'] } }
+                                  : s,
+                              ),
+                            )
+                          }
+                        >
+                          <SelectTrigger className="h-8 w-44 text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {CONDITION_OPS.map((o) => (
+                              <SelectItem key={o.value} value={o.value}>
+                                {o.label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        {CONDITION_OPS.find((o) => o.value === step.condition!.operator)?.needsValue && (
+                          <Input
+                            value={step.condition.value ?? ''}
+                            onChange={(e) =>
+                              setSteps((prev) =>
+                                prev.map((s, j) =>
+                                  j === i && s.condition
+                                    ? { ...s, condition: { ...s.condition, value: e.target.value } }
+                                    : s,
+                                ),
+                              )
+                            }
+                            placeholder="value"
+                            className="h-8 w-40 text-xs"
+                          />
+                        )}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="text-muted-foreground ml-auto h-8 text-xs"
+                          onClick={() =>
+                            setSteps((prev) => prev.map((s, j) => (j === i ? { ...s, condition: null } : s)))
+                          }
+                        >
+                          Remove
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="text-muted-foreground w-fit text-xs"
+                        onClick={() =>
+                          setSteps((prev) =>
+                            prev.map((s, j) =>
+                              j === i
+                                ? { ...s, condition: { source: 'previous', operator: 'contains', value: '' } }
+                                : s,
+                            ),
+                          )
+                        }
+                      >
+                        <PlusIcon className="size-3" />
+                        Add condition
+                      </Button>
+                    )}
                   </div>
                 ))}
                 <Button

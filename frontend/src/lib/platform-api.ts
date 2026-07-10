@@ -256,12 +256,28 @@ export type ExecutionStatus =
   | 'FAILED'
   | 'CANCELLED'
 
+export type StepConditionOperator =
+  | 'contains'
+  | 'not_contains'
+  | 'equals'
+  | 'not_equals'
+  | 'is_empty'
+  | 'is_not_empty'
+
+export interface StepCondition {
+  source: 'previous' | 'input'
+  operator: StepConditionOperator
+  value?: string
+}
+
 export interface WorkflowStep {
   order: number
   agentType: AgentType | 'PLANNER' | 'REVIEWER'
   inputTemplate: string
   /** Pauses the execution on this step until an admin approves it. */
   requiresApproval?: boolean
+  /** C4: only run this step when the predicate holds; else skip it. */
+  condition?: StepCondition | null
 }
 
 export interface Workflow {

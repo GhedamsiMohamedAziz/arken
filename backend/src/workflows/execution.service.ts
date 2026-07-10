@@ -199,6 +199,14 @@ async function runExecution(
 
     for (const step of steps) {
       if (doneOrders.has(step.order)) continue;
+
+      // Conditional step (C4): skip when the predicate is false; the chained
+      // {{previous.output}} carries through unchanged to the next step.
+      if (step.condition && !evalStepCondition(step.condition, { input: exec.input, previousOutput })) {
+        log.info({ stepOrder: step.order }, "workflow step skipped (condition false)");
+        continue;
+      }
+
       if (cancelFlags.has(executionId)) {
         finalStatus = WorkflowExecutionStatus.CANCELLED;
         errorMessage = "Cancelled by user.";
@@ -459,6 +467,39 @@ export async function failWaitingExecution(
     { executionId, tenantId: exec.tenantId, errorMessage },
     "waiting execution failed (approval rejected/expired)"
   );
+}
+
+/**
+ * Evaluate a step's skip predicate (C4). `source` picks the subject (the
+ * previous step's output, or the workflow input); the operator compares it to
+ * `value`. Unknown/malformed conditions default to "run" (true) — a bad
+ * condition never silently drops a step.
+ */
+export function evalStepCondition(
+  condition: unknown,
+  ctx: { input: string; previousOutput: string }
+): boolean {
+  if (!condition || typeof condition !== "object") return true;
+  const c = condition as { source?: string; operator?: string; value?: string };
+  const subject = c.source === "input" ? ctx.input : ctx.previousOutput;
+  const s = String(subject ?? "");
+  const v = String(c.value ?? "");
+  switch (c.operator) {
+    case "contains":
+      return s.toLowerCase().includes(v.toLowerCase());
+    case "not_contains":
+      return !s.toLowerCase().includes(v.toLowerCase());
+    case "equals":
+      return s.trim() === v.trim();
+    case "not_equals":
+      return s.trim() !== v.trim();
+    case "is_empty":
+      return s.trim() === "";
+    case "is_not_empty":
+      return s.trim() !== "";
+    default:
+      return true;
+  }
 }
 
 async function lastStepOutput(executionId: string): Promise<string> {

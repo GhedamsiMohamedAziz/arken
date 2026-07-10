@@ -476,6 +476,11 @@ model WorkflowStep {
   // this step until an ADMIN+ approves it. Exposed in the create API; the
   // current UI never sends it, so it defaults to false.
   requiresApproval Boolean   @default(false)
+  // Conditional step (C4): when set, the step only runs if the predicate is
+  // true (evaluated against the previous step's output or the workflow input);
+  // otherwise it's skipped and {{previous.output}} carries through unchanged.
+  // Shape: { source: "previous"|"input", operator, value? }.
+  condition        Json?
 
   workflow Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
 
