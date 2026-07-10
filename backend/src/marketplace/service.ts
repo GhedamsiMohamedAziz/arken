@@ -1,0 +1,211 @@
+import { randomBytes } from "crypto";
+import { FlowRunStatus, HookProvider, Prisma, TriggerType } from "@prisma/client";
+import { prisma } from "../prisma";
+import { logger } from "../logger";
+import { HttpError, notFound } from "../middleware/error";
+import { createRun } from "../services/run.service";
+import { runFlow, type FlowContext, type FlowDefinition } from "./flow-engine";
+
+/* ---------- catalog reads ---------- */
+
+export async function listTemplates(opts: { category?: string; q?: string }) {
+  const where: Prisma.MarketplaceTemplateWhereInput = {};
+  if (opts.category) where.category = opts.category;
+  if (opts.q) {
+    where.OR = [
+      { name: { contains: opts.q, mode: "insensitive" } },
+      { description: { contains: opts.q, mode: "insensitive" } },
+      { tags: { has: opts.q.toLowerCase() } },
+    ];
+  }
+  return prisma.marketplaceTemplate.findMany({ where, orderBy: [{ category: "asc" }, { name: "asc" }] });
+}
+
+export async function listCategories(): Promise<string[]> {
+  const rows = await prisma.marketplaceTemplate.findMany({
+    where: { category: { not: null } },
+    distinct: ["category"],
+    select: { category: true },
+    orderBy: { category: "asc" },
+  });
+  return rows.map((r) => r.category!).filter(Boolean);
+}
+
+export async function getTemplate(id: string) {
+  const t = await prisma.marketplaceTemplate.findUnique({ where: { id } });
+  if (!t) throw notFound();
+  return t;
+}
+
+/* ---------- install: template → native Flow + trigger ---------- */
+
+/** The trigger source/provider follow the flow's trigger piece. */
+function sourceForPiece(piece: string | undefined): { source: TriggerType; provider: HookProvider } {
+  switch (piece) {
+    case "github":
+      return { source: TriggerType.GITHUB, provider: HookProvider.GITHUB };
+    case "gmail":
+      return { source: TriggerType.GMAIL, provider: HookProvider.GMAIL };
+    case "slack":
+      return { source: TriggerType.SLACK, provider: HookProvider.SLACK };
+    default:
+      return { source: TriggerType.WEBHOOK, provider: HookProvider.GENERIC };
+  }
+}
+
+/**
+ * Installs a template into a workspace: creates a native `Flow` and the trigger
+ * that fires it (a `TriggerSchedule` for cron templates, otherwise a
+ * `TriggerHook` that reuses the signed webhook ingress). Both trigger types
+ * carry `flowId`, so the existing ingress/scheduler runs the flow.
+ */
+export async function installTemplate(
+  tenantId: string,
+  opts: { workspaceId: string; templateId: string; name?: string },
+) {
+  const template = await getTemplate(opts.templateId);
+  const definition = template.definition as unknown as FlowDefinition;
+  const flowName = opts.name?.trim() || template.name;
+  // Short suffix keeps the trigger name unique per workspace on repeat installs.
+  const suffix = randomBytes(3).toString("hex");
+  const triggerName = `${flowName} (${suffix})`.slice(0, 50);
+
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const flow = await tx.flow.create({
+        data: {
+          tenantId,
+          workspaceId: opts.workspaceId,
+          name: flowName,
+          description: template.description,
+          definition: template.definition as object,
+          templateId: template.id,
+        },
+      });
+
+      if (definition.trigger?.type === "cron") {
+        const settings = definition.trigger.settings ?? {};
+        const cron = typeof settings.cron === "string" ? settings.cron : "0 9 * * *";
+        const timezone = typeof settings.timezone === "string" ? settings.timezone : "UTC";
+        const schedule = await tx.triggerSchedule.create({
+          data: {
+            tenantId,
+            workspaceId: opts.workspaceId,
+            flowId: flow.id,
+            name: triggerName,
+            cron,
+            timezone,
+            input: "{{payload}}",
+          },
+        });
+        return { flow, trigger: { kind: "schedule" as const, id: schedule.id, name: schedule.name } };
+      }
+
+      const { source, provider } = sourceForPiece(definition.trigger?.piece);
+      const hook = await tx.triggerHook.create({
+        data: {
+          tenantId,
+          workspaceId: opts.workspaceId,
+          flowId: flow.id,
+          name: triggerName,
+          source,
+          provider,
+          inputTemplate: "{{payload}}",
+          token: `wht_${randomBytes(24).toString("base64url")}`,
+        },
+      });
+      return { flow, trigger: { kind: "hook" as const, id: hook.id, name: hook.name, token: hook.token } };
+    });
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      throw new HttpError(409, "NAME_TAKEN", "An automation with this name already exists.");
+    }
+    throw err;
+  }
+}
+
+/* ---------- flow reads ---------- */
+
+export async function listFlows(tenantId: string, workspaceId?: string) {
+  return prisma.flow.findMany({
+    where: { tenantId, ...(workspaceId ? { workspaceId } : {}) },
+    orderBy: { createdAt: "desc" },
+  });
+}
+
+export async function getFlow(tenantId: string, flowId: string) {
+  const flow = await prisma.flow.findFirst({ where: { id: flowId, tenantId } });
+  if (!flow) throw notFound();
+  return flow;
+}
+
+export async function listFlowRuns(tenantId: string, flowId: string) {
+  await getFlow(tenantId, flowId);
+  return prisma.flowRun.findMany({ where: { flowId, tenantId }, orderBy: { createdAt: "desc" }, take: 50 });
+}
+
+/**
+ * Uninstall a flow. Its FlowRuns cascade; any hooks/schedules that pointed at it
+ * are detached first (their `flowId` is a loose reference, not an FK) so a
+ * deleted flow can never be dispatched by a lingering trigger.
+ */
+export async function deleteFlow(tenantId: string, flowId: string): Promise<void> {
+  await getFlow(tenantId, flowId); // tenant-scoped 404 if not ours
+  await prisma.triggerHook.updateMany({ where: { tenantId, flowId }, data: { flowId: null } });
+  await prisma.triggerSchedule.updateMany({ where: { tenantId, flowId }, data: { flowId: null } });
+  await prisma.flow.delete({ where: { id: flowId } });
+}
+
+/* ---------- execution ---------- */
+
+/**
+ * The `agent` bridge: an agent step (or an unimplemented piece) enqueues a real
+ * Arken run on an agent in the flow's workspace and returns a reference. The
+ * run executes asynchronously on Arken's queue — the synchronous flow does not
+ * block on it, so downstream steps receive the reference, not the agent's final
+ * output (a documented v1 semantic). Failures degrade softly so native steps
+ * still complete.
+ */
+function makeRunAgent(tenantId: string, workspaceId: string) {
+  return async (input: { agentId?: string; task: string; ctx: FlowContext }): Promise<unknown> => {
+    try {
+      let agentId = input.agentId;
+      if (!agentId) {
+        const agent = await prisma.agent.findFirst({ where: { tenantId, workspaceId }, orderBy: { createdAt: "asc" } });
+        agentId = agent?.id;
+      }
+      if (!agentId) return { dispatched: false, reason: "no agent available in this workspace" };
+      const { run } = await createRun(tenantId, { workspaceId, agentId, input: input.task });
+      return { dispatched: true, runId: run.id, agentId };
+    } catch (err) {
+      logger.warn({ err }, "flow agent bridge failed to dispatch a run");
+      return { dispatched: false, reason: err instanceof Error ? err.message : "dispatch failed" };
+    }
+  };
+}
+
+/** Executes a flow now against a (test or real) trigger payload; records a FlowRun. */
+export async function runFlowNow(tenantId: string, flowId: string, trigger: unknown) {
+  const flow = await getFlow(tenantId, flowId);
+  const definition = flow.definition as unknown as FlowDefinition;
+
+  const started = await prisma.flowRun.create({
+    data: { flowId: flow.id, tenantId, status: FlowRunStatus.RUNNING, trigger: (trigger ?? {}) as object, startedAt: new Date() },
+  });
+
+  const result = await runFlow(definition, trigger ?? {}, {
+    runAgent: makeRunAgent(tenantId, flow.workspaceId),
+    log: (msg) => logger.info({ flowId: flow.id }, `[flow] ${msg}`),
+  });
+
+  return prisma.flowRun.update({
+    where: { id: started.id },
+    data: {
+      status: result.status === "SUCCEEDED" ? FlowRunStatus.SUCCEEDED : FlowRunStatus.FAILED,
+      steps: result.steps as object,
+      output: (result.output ?? null) as Prisma.InputJsonValue,
+      error: result.error ?? null,
+      finishedAt: new Date(),
+    },
+  });
+}

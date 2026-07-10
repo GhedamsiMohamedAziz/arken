@@ -87,6 +87,16 @@ enum TriggerType {
   INTERNAL
 }
 
+// Native webhook provider for a TriggerHook (drift-reconciled from the
+// native_trigger_providers migration that shipped to the DB ahead of schema).
+enum HookProvider {
+  GENERIC
+  GITHUB
+  SLACK
+  GMAIL
+  ACTIVEPIECES
+}
+
 enum MCPConnectionStatus {
   DISCONNECTED
   PENDING_AUTH
@@ -178,13 +188,19 @@ model User {
   avatarUrl    String   @default("")
   coverUrl     String   @default("")
   preferences  Json     @default("{\"emailNotifications\":true,\"productUpdates\":true,\"weeklyDigest\":false}")
+  // Email verification: null until the address is confirmed. A tenant may only
+  // run agents once its owner is verified (metered-spend abuse gate).
+  emailVerifiedAt DateTime?
+  // A requested email change, applied only after the new address is confirmed.
+  pendingEmail    String?
   createdAt    DateTime @default(now())
 
-  tenant          Tenant               @relation(fields: [tenantId], references: [id])
+  tenant          Tenant                   @relation(fields: [tenantId], references: [id])
   workspaces      Workspace[]
   notifications   Notification[]
-  sentInvitations Invitation[]         @relation("InvitedBy")
+  sentInvitations Invitation[]             @relation("InvitedBy")
   resetTokens     PasswordResetToken[]
+  emailTokens     EmailVerificationToken[]
 
   @@index([tenantId])
 }
@@ -214,6 +230,23 @@ model PasswordResetToken {
   id        String    @id @default(cuid())
   userId    String
   tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// One-time token (sha256 hash) for confirming an email address. `newEmail` is
+// null for a signup-verification token and the requested address for an
+// email-change token. Mirrors PasswordResetToken; expired/used rows are ignored.
+model EmailVerificationToken {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  newEmail  String?
   expiresAt DateTime
   usedAt    DateTime?
   createdAt DateTime  @default(now())
@@ -297,6 +330,8 @@ model Run {
   triggerRunId        String?
   stepOrder           Int?
   depth               Int       @default(0)
+  // Lineage: the run this one was launched from via "Rerun" (null for originals).
+  rerunOfRunId        String?
   startedAt           DateTime?
   finishedAt          DateTime?
   createdAt           DateTime  @default(now())
@@ -308,6 +343,8 @@ model Run {
   events            RunEvent[]
   parentRun         Run?               @relation("RunChildren", fields: [parentRunId], references: [id])
   childRuns         Run[]              @relation("RunChildren")
+  rerunOf           Run?               @relation("RunReruns", fields: [rerunOfRunId], references: [id])
+  reruns            Run[]              @relation("RunReruns")
   workflowExecution WorkflowExecution? @relation(fields: [workflowExecutionId], references: [id])
   triggerRun        TriggerRun?        @relation(fields: [triggerRunId], references: [id])
 
@@ -355,12 +392,15 @@ model TriggerHook {
   workspaceId   String
   agentId       String?
   workflowId    String?
+  flowId        String?
   name          String
   source        TriggerType
-  token         String      @unique
-  inputTemplate String      @db.Text
-  enabled       Boolean     @default(true)
-  createdAt     DateTime    @default(now())
+  token         String       @unique
+  inputTemplate String       @db.Text
+  enabled       Boolean      @default(true)
+  provider      HookProvider @default(GENERIC)
+  secret        String?
+  createdAt     DateTime     @default(now())
 
   triggerRuns TriggerRun[]
 
@@ -374,8 +414,12 @@ model TriggerSchedule {
   workspaceId   String
   agentId       String?
   workflowId    String?
+  flowId        String?
   name          String
   cron          String
+  // IANA timezone the cron expression is evaluated in (existing rows default to
+  // UTC, which matches the prior server-local-in-UTC-deploys behavior).
+  timezone      String    @default("UTC")
   input         String    @db.Text
   enabled       Boolean   @default(true)
   extScheduleId String?
@@ -598,6 +642,7 @@ model Approval {
   requestedById String?
   decidedById   String?
   decidedAt     DateTime?
+  decisionReason String?       // optional note captured when rejecting (or approving)
   expiresAt     DateTime
   executionId   String?
   stepOrder     Int?
@@ -621,4 +666,110 @@ model ModelPricing {
   enabled          Boolean  @default(true)
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
+}
+
+/* ---------- Workflows Marketplace: native flow engine ---------- */
+
+enum FlowRunStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+// A native Arken flow (trigger + ordered steps), executed by the flow engine
+// with no dependency on Activepieces. `definition` holds the full graph — see
+// flow-engine.ts (FlowDefinition). Installed from a MarketplaceTemplate or
+// authored directly.
+model Flow {
+  id          String   @id @default(cuid())
+  tenantId    String
+  workspaceId String
+  name        String
+  description String?  @db.Text
+  definition  Json
+  enabled     Boolean  @default(true)
+  templateId  String? // MarketplaceTemplate this was installed from
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  runs FlowRun[]
+
+  @@index([tenantId])
+  @@index([workspaceId])
+}
+
+// One execution of a Flow. `steps` records each step's resolved output so the
+// run can be replayed/traced; `output` is the final step's result.
+model FlowRun {
+  id         String        @id @default(cuid())
+  flowId     String
+  tenantId   String
+  status     FlowRunStatus @default(PENDING)
+  trigger    Json?
+  output     Json?
+  steps      Json?
+  error      String?       @db.Text
+  startedAt  DateTime?
+  finishedAt DateTime?
+  createdAt  DateTime      @default(now())
+
+  flow Flow @relation(fields: [flowId], references: [id], onDelete: Cascade)
+
+  @@index([flowId])
+  @@index([tenantId])
+}
+
+// Imported Activepieces catalog (one-time snapshot), normalized into Arken flow
+// definitions so templates run natively. `raw` keeps the original AP blueprint.
+model MarketplaceTemplate {
+  id          String   @id @default(cuid())
+  externalId  String?  @unique
+  name        String
+  description String?  @db.Text
+  category    String?
+  tags        String[]
+  icon        String?
+  definition  Json
+  raw         Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([category])
+}
+
+// Audit-lite (Enterprise "audit: true"): an append-only record of security- and
+// governance-relevant mutations (role changes, invites, workspace + org
+// changes). actorEmail is denormalized so entries survive user deletion.
+model AuditLog {
+  id          String   @id @default(cuid())
+  tenantId    String
+  actorUserId String?
+  actorEmail  String
+  action      String
+  targetType  String?
+  targetId    String?
+  targetLabel String?
+  metadata    Json?
+  createdAt   DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+}
+
+// Enterprise SSO (Phase D): a tenant's SSO configuration. The actual IdP
+// handshake runs through WorkOS when WORKOS_API_KEY is set; this row holds the
+// org-admin config (which email domain routes to SSO, and the WorkOS
+// connection id). One row per tenant.
+model SsoConnection {
+  id           String   @id @default(cuid())
+  tenantId     String   @unique
+  domain       String // email domain that uses SSO, e.g. "acme.com"
+  provider     String   @default("workos")
+  connectionId String? // WorkOS connection id (set by an admin)
+  enabled      Boolean  @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([domain])
 }
