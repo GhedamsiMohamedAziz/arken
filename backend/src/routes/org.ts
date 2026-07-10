@@ -67,7 +67,7 @@ const SsoSchema = z.object({
     .trim()
     .min(3)
     .max(255)
-    .regex(/^[a-z0-9.-]+\.[a-z]{2,}$/i, "Enter a valid email domain (e.g. acme.com)."),
+    .regex(/^[a-z0-9.-]+\.[a-z]{2,}$/i, "Enter a valid email domain (e.g. example.com)."),
   connectionId: z.string().trim().max(200).optional(),
   enabled: z.boolean(),
 });

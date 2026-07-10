@@ -345,7 +345,7 @@ export const STARTER_CATALOG: CatalogTemplate[] = [
           piece: "transform",
           inputs: { value: { title: "[alert] {{trigger.body.title}}", body: "Fingerprint: {{trigger.body.culprit}}\n\n{{trigger.body.message}}", labels: ["incident"] } },
         },
-        { id: "issue", name: "Create GitHub issue", piece: "http", inputs: { method: "POST", url: "https://api.github.com/repos/acme/app/issues", body: "{{steps.shape}}" } },
+        { id: "issue", name: "Create GitHub issue", piece: "http", inputs: { method: "POST", url: "https://api.github.com/repos/your-org/your-repo/issues", body: "{{steps.shape}}" } },
         { id: "ping", name: "Ping on-call", piece: "http", inputs: { method: "POST", url: "https://slack.example/webhook", body: { text: "New incident issue: {{steps.issue.body.html_url}}" } } },
       ],
     },
@@ -798,7 +798,7 @@ export const STARTER_CATALOG: CatalogTemplate[] = [
       trigger: { type: "webhook", piece: "webhook" },
       steps: [
         { id: "triage", name: "Assess severity & fix", piece: "agent", inputs: { task: "Triage this dependency alert — severity, blast radius, and the exact upgrade to apply:\n{{trigger.body}}" } },
-        { id: "issue", name: "Open a triaged issue", piece: "http", inputs: { method: "POST", url: "https://api.github.com/repos/acme/app/issues", body: { title: "[deps] {{trigger.body.package}} {{trigger.body.advisory}}", body: "{{steps.triage}}", labels: ["security", "dependencies"] } } },
+        { id: "issue", name: "Open a triaged issue", piece: "http", inputs: { method: "POST", url: "https://api.github.com/repos/your-org/your-repo/issues", body: { title: "[deps] {{trigger.body.package}} {{trigger.body.advisory}}", body: "{{steps.triage}}", labels: ["security", "dependencies"] } } },
       ],
     },
   },

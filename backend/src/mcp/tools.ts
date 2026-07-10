@@ -270,7 +270,7 @@ async function executeBrowserTool(tool: string, args: Args): Promise<unknown> {
     throw new HttpError(422, "VALIDATION_ERROR", "url must be http(s).");
   }
   const res = await fetch(url, {
-    headers: { "user-agent": "acme-agent-platform/1.0" },
+    headers: { "user-agent": "arken-agent-platform/1.0" },
     signal: AbortSignal.timeout(30_000),
     redirect: "follow",
   });

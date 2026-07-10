@@ -169,7 +169,7 @@ function SignUpForm() {
               <Label htmlFor="organization">Organization (optional)</Label>
               <Input
                 id="organization"
-                placeholder="Acme Inc."
+                placeholder="Your company"
                 value={organization}
                 onChange={(e) => setOrganization(e.target.value)}
                 maxLength={100}

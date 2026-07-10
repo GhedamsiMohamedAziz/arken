@@ -786,7 +786,7 @@ function SsoCard() {
               id="sso-domain"
               value={domain}
               onChange={(e) => setDomain(e.target.value)}
-              placeholder="acme.com"
+              placeholder="example.com"
               disabled={!isOwner}
               required
             />
