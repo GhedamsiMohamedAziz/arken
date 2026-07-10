@@ -1,5 +1,6 @@
 import { MCPServer, MCPServerType } from "@prisma/client";
 import { HttpError } from "../middleware/error";
+import { safeFetch } from "../lib/safe-fetch";
 
 /**
  * Host-side tool executors for remote MCP servers. The OAuth access token is
@@ -269,10 +270,10 @@ async function executeBrowserTool(tool: string, args: Args): Promise<unknown> {
   if (!/^https?:\/\//.test(url)) {
     throw new HttpError(422, "VALIDATION_ERROR", "url must be http(s).");
   }
-  const res = await fetch(url, {
+  // `url` is fully agent-controlled — go through safeFetch so it can't be aimed
+  // at loopback / private ranges / cloud metadata (directly or via a redirect).
+  const res = await safeFetch(url, {
     headers: { "user-agent": "arken-agent-platform/1.0" },
-    signal: AbortSignal.timeout(30_000),
-    redirect: "follow",
   });
   const html = await res.text();
   const text = html
