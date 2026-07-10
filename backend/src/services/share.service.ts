@@ -120,12 +120,17 @@ function toPublic(node: TraceNode): PublicReplay {
       startedAt: node.run.startedAt,
       finishedAt: node.run.finishedAt,
     },
-    events: node.events.map((e) => ({
-      seq: e.seq,
-      type: e.type,
-      payload: scrubPayload(e.type, e.payload),
-      createdAt: e.createdAt,
-    })),
+    events: node.events
+      // RUN_PROGRESS carries only free-text `message`, which is dropped on the
+      // public replay — so the event would be an empty tick. Filter it out
+      // entirely; the substantive timeline (LLM/TOOL/FILE) still shows.
+      .filter((e) => e.type !== "RUN_PROGRESS")
+      .map((e) => ({
+        seq: e.seq,
+        type: e.type,
+        payload: scrubPayload(e.type, e.payload),
+        createdAt: e.createdAt,
+      })),
     children: node.children.map(toPublic),
     costs: node.costs,
   };

@@ -218,9 +218,18 @@ async function acquireTenantSlot(tenantId: string): Promise<boolean> {
   return true;
 }
 
+// Decrement-and-maybe-delete as ONE atomic step. A plain decr-then-del leaks a
+// concurrent acquire's incr if it interleaves between the two commands, letting
+// a tenant briefly run limit+1. The Lua body runs atomically on the Redis side,
+// so no acquire can slip in between the decrement and the cleanup delete.
+const RELEASE_SLOT_LUA = `
+local v = redis.call('decr', KEYS[1])
+if v <= 0 then redis.call('del', KEYS[1]) end
+return v
+`;
+
 async function releaseTenantSlot(tenantId: string): Promise<void> {
-  const left = await bullConnection().decr(TENANT_ACTIVE_PREFIX + tenantId);
-  if (left <= 0) await bullConnection().del(TENANT_ACTIVE_PREFIX + tenantId);
+  await bullConnection().eval(RELEASE_SLOT_LUA, 1, TENANT_ACTIVE_PREFIX + tenantId);
 }
 
 /** Slot counters are this process's live state: a crash leaks them, so they
@@ -316,6 +325,9 @@ export async function requestCancel(runId: string): Promise<void> {
       .remove(runJobId(runId))
       .catch((err) => logger.debug({ err, runId }, "queued job removal failed"));
     finishLogs(runId, RunStatus.CANCELLED);
+    // execute() never runs for a job cancelled while QUEUED, so its finally-block
+    // cleanup won't fire — drop the flag here to avoid leaking the Set entry.
+    cancelRequested.delete(runId);
     return;
   }
 
