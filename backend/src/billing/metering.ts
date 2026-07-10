@@ -1,9 +1,39 @@
-import { MeterKind, Prisma, WorkspaceStatus } from "@prisma/client";
+import { MeterKind, Prisma, Role, WorkspaceStatus } from "@prisma/client";
 import { prisma } from "../prisma";
 import { config } from "../config";
 import { logger } from "../logger";
 import { HttpError } from "../middleware/error";
 import { entitlementsFor, isUnlimited } from "./plans";
+
+/**
+ * Loud spend-cap alert (flagship hardening): when the cap is hit, runs start
+ * failing with 402 — tell the tenant's admins/owners ONCE per period so they
+ * can raise the cap, instead of watching agents silently fail. Best-effort +
+ * de-duped; never blocks the 402.
+ */
+async function notifySpendCapReached(tenantId: string, cap: number, periodStart: Date): Promise<void> {
+  const title = "Spend cap reached";
+  const already = await prisma.notification.findFirst({
+    where: { tenantId, title, createdAt: { gte: periodStart } },
+    select: { id: true },
+  });
+  if (already) return;
+  const admins = await prisma.user.findMany({
+    where: { tenantId, role: { in: [Role.ADMIN, Role.OWNER] } },
+    select: { id: true },
+  });
+  if (admins.length === 0) return;
+  await prisma.notification
+    .createMany({
+      data: admins.map((a) => ({
+        userId: a.id,
+        tenantId,
+        title,
+        body: `Your monthly LLM spend hit the $${cap} cap. New agent runs are blocked until you raise the cap or upgrade.`,
+      })),
+    })
+    .catch(() => undefined);
+}
 
 /**
  * Phase 2 metering + enforcement.
@@ -184,6 +214,8 @@ export async function assertSpendCapNotExceeded(tenantId: string): Promise<void>
     _sum: { costUsd: true },
   });
   if (Number(agg._sum.costUsd ?? 0) >= cap) {
+    // Alert the tenant's admins (once per period), then block the call.
+    void notifySpendCapReached(tenantId, cap, periodStart);
     throw new HttpError(
       402,
       "SPEND_CAP_EXCEEDED",
