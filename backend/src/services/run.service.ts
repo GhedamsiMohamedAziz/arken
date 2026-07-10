@@ -153,11 +153,30 @@ export async function createRun(
     throw err;
   }
 
+  // Enqueue BEFORE metering: if the durable queue is unreachable we fail the
+  // run closed and return a hard error, so the client never sees a QUEUED run
+  // that will never execute, and the tenant is not billed for it.
+  try {
+    await enqueueRun(run.id, tenantId, timeoutMs, input.maxRounds);
+  } catch {
+    await prisma.run
+      .update({
+        where: { id: run.id },
+        data: {
+          status: RunStatus.FAILED,
+          errorMessage: "Could not queue the run (queue unavailable).",
+          finishedAt: new Date(),
+        },
+      })
+      .catch(() => undefined);
+    throw new HttpError(503, "QUEUE_UNAVAILABLE", "The run could not be queued. Please retry.");
+  }
+
   // RUNS meter (top-level runs only; workflow steps + delegated children are
   // metered for compute in the runner, not counted against the run quota).
+  // Recorded only after a successful enqueue so a dropped run is never billed.
   await recordUsage({ tenantId, meter: MeterKind.RUNS, quantity: 1, idempotencyKey: `run:${run.id}` });
 
-  enqueueRun(run.id, tenantId, timeoutMs, input.maxRounds);
   return { run: toPublicRun(run), replayed: false };
 }
 

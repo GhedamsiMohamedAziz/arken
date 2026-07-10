@@ -244,6 +244,80 @@ describe("runFlow — loop", () => {
     expect(res.status).toBe("SUCCEEDED");
     expect(res.steps[0].output).toEqual({ count: 0 });
   });
+
+  it("caps trigger-controlled fan-out at 1000 iterations and logs the truncation", async () => {
+    const log = vi.fn();
+    const items = Array.from({ length: 1001 }, (_, i) => i);
+    const def: FlowDefinition = {
+      trigger: { type: "webhook" },
+      steps: [
+        {
+          id: "each",
+          piece: "loop",
+          inputs: { items: "{{trigger.items}}" },
+          loop: [{ id: "noop", piece: "transform", inputs: { value: "{{item}}" } }],
+        },
+      ],
+    };
+    const res = await runFlow(def, { items }, { log });
+    expect(res.status).toBe("SUCCEEDED");
+    // Only the first 1000 elements are processed — a huge payload cannot spawn
+    // unbounded downstream work from a single trigger.
+    expect(res.steps[0].output).toEqual({ count: 1000 });
+    expect(res.steps[0].children).toHaveLength(1000);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("exceeds cap 1000"));
+  });
+});
+
+describe("runFlow — http SSRF guard", () => {
+  const httpFlow = (url: string): FlowDefinition => ({
+    trigger: { type: "webhook" },
+    steps: [{ id: "call", piece: "http", inputs: { url } }],
+  });
+  const okFetch = (async () =>
+    new Response("{}", { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+
+  it.each([
+    ["ipv4 metadata", "http://169.254.169.254/latest/meta-data/"],
+    ["ipv4 loopback", "http://127.0.0.1/"],
+    ["ipv4 private", "http://10.1.2.3/"],
+    ["ipv6 loopback", "http://[::1]/"],
+    ["ipv6 unspecified", "http://[::]/"],
+    ["ipv4-mapped dotted metadata", "http://[::ffff:169.254.169.254]/"],
+    ["ipv4-mapped hex metadata", "http://[::ffff:a9fe:a9fe]/"],
+    ["ipv4-mapped dotted loopback", "http://[::ffff:127.0.0.1]/"],
+    ["link-local ipv6", "http://[fe80::1]/"],
+    ["decimal-encoded loopback", "http://2130706433/"],
+  ])("blocks %s", async (_label, url) => {
+    const res = await runFlow(httpFlow(url), {}, { fetch: okFetch });
+    expect(res.status).toBe("FAILED");
+    expect(res.error).toMatch(/blocked (private\/loopback address|internal host)/);
+  });
+
+  it("re-validates redirects — a public URL that 302s to metadata is blocked", async () => {
+    const redirectFetch = (async (url: string, init?: RequestInit) => {
+      // The guard must pass redirect:"manual" so we can inspect the hop.
+      expect(init?.redirect).toBe("manual");
+      if (String(url).includes("attacker")) {
+        return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/" } });
+      }
+      return new Response("secret-metadata", { status: 200 });
+    }) as unknown as typeof fetch;
+    const res = await runFlow(httpFlow("https://attacker.test/redir"), {}, { fetch: redirectFetch });
+    expect(res.status).toBe("FAILED");
+    expect(res.error).toContain("blocked private/loopback address");
+  });
+
+  it("passes an AbortSignal so a hostile endpoint cannot hang the run forever", async () => {
+    let sawSignal = false;
+    const inspectFetch = (async (_url: string, init?: RequestInit) => {
+      sawSignal = init?.signal instanceof AbortSignal;
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const res = await runFlow(httpFlow("https://api.test/ok"), {}, { fetch: inspectFetch });
+    expect(res.status).toBe("SUCCEEDED");
+    expect(sawSignal).toBe(true);
+  });
 });
 
 describe("runFlow — logic pieces (filter/text/math)", () => {

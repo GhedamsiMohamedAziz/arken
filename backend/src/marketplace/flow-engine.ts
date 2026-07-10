@@ -167,12 +167,36 @@ function getIn(obj: unknown, path: string): unknown {
   return cur;
 }
 
+// Runtime bounds for the `http` piece. URLs are admin-authored but the *values*
+// interpolated into them (and the redirects a remote server returns) are not, so
+// every hop is re-validated and the whole call is time-boxed.
+const HTTP_TIMEOUT_MS = 30_000;
+const HTTP_MAX_REDIRECTS = 5;
+// A `loop` runs its body once per element of `items`, which is trigger-controlled;
+// cap the fan-out so one webhook payload can't spawn a million agent runs.
+const MAX_LOOP_ITERATIONS = 1000;
+
+/** Blocks the private/loopback/link-local/metadata IPv4 ranges (checks first two octets). */
+function assertSafeV4(a: number, b: number): void {
+  if (
+    a === 0 ||
+    a === 127 ||
+    a === 10 ||
+    (a === 169 && b === 254) || // link-local incl. cloud metadata 169.254.169.254
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  ) {
+    throw new Error("http step: blocked private/loopback address");
+  }
+}
+
 /**
  * SSRF guard for the `http` piece (defense-in-depth). Flows are ADMIN-authored,
  * but URLs are runtime-interpolated from trigger/step data, so block the obvious
  * internal targets — loopback, private ranges, link-local (incl. cloud metadata
- * 169.254.169.254), and internal-only hostnames. Not a full DNS-rebinding
- * defence; pair with network egress controls for that.
+ * 169.254.169.254), IPv4-mapped IPv6 forms, and internal-only hostnames. Called
+ * on the initial URL AND on every redirect hop (see `safeFetch`). Not a full
+ * DNS-rebinding defence; pair with network egress controls for that.
  */
 function assertSafeHttpUrl(raw: string): void {
   let u: URL;
@@ -194,24 +218,68 @@ function assertSafeHttpUrl(raw: string): void {
   ) {
     throw new Error("http step: blocked internal host");
   }
+  // Plain IPv4 literal (URL normalizes decimal/octal/hex forms to dotted-quad).
   const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (v4) {
-    const a = Number(v4[1]);
-    const b = Number(v4[2]);
-    if (
-      a === 0 ||
-      a === 127 ||
-      a === 10 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
-    ) {
+    assertSafeV4(Number(v4[1]), Number(v4[2]));
+    return;
+  }
+  // IPv6 literal — including the IPv4-mapped forms that bypass a naive check.
+  if (host.includes(":")) {
+    if (host === "::" || host === "::1") {
+      throw new Error("http step: blocked private/loopback address");
+    }
+    // IPv4-mapped, dotted tail: ::ffff:169.254.169.254
+    const mappedV4 = host.match(/:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (mappedV4) {
+      assertSafeV4(Number(mappedV4[1]), Number(mappedV4[2]));
+      return;
+    }
+    // IPv4-mapped, hex tail: ::ffff:a9fe:a9fe  (= 169.254.169.254)
+    const mappedHex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      assertSafeV4((hi >> 8) & 255, hi & 255);
+      return;
+    }
+    // Link-local fe80::/10 (fe80–febf) and unique-local fc00::/7 (fc/fd).
+    if (/^fe[89ab]/i.test(host) || /^f[cd]/i.test(host)) {
       throw new Error("http step: blocked private/loopback address");
     }
   }
-  if (host === "::1" || host.startsWith("fe80") || host.startsWith("fc") || host.startsWith("fd")) {
-    throw new Error("http step: blocked private/loopback address");
+}
+
+/**
+ * Fetch that re-validates every redirect hop against the SSRF guard and
+ * time-boxes the whole call. Without this, a public URL that 302s to
+ * 169.254.169.254 would reach cloud metadata because the guard only saw the
+ * first (safe) URL. Manual redirect handling mirrors fetch's method/body rules
+ * for 301/302/303 so ordinary redirects still behave.
+ */
+async function safeFetch(
+  startUrl: string,
+  init: RequestInit,
+  fetchFn: ResolvedDeps["fetch"],
+): Promise<Response> {
+  let url = startUrl;
+  let current: RequestInit = init;
+  for (let hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
+    assertSafeHttpUrl(url);
+    const res = await fetchFn(url, {
+      ...current,
+      redirect: "manual",
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    });
+    const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
+    if (!location) return res;
+    url = new URL(location, url).toString();
+    // 303 (and 301/302 on an unsafe method) downgrade to a bodyless GET.
+    const method = String(current.method ?? "GET").toUpperCase();
+    if (res.status === 303 || (res.status < 303 && method !== "GET" && method !== "HEAD")) {
+      current = { ...current, method: "GET", body: undefined };
+    }
   }
+  throw new Error("http step: too many redirects");
 }
 
 type PieceHandler = (
@@ -346,15 +414,19 @@ const PIECES: Record<string, PieceHandler> = {
     const method = String(inputs.method ?? "GET").toUpperCase();
     const headers = (inputs.headers as Record<string, string> | undefined) ?? {};
     const hasBody = inputs.body !== undefined && method !== "GET" && method !== "HEAD";
-    const res = await deps.fetch(url, {
-      method,
-      headers: { ...(hasBody ? { "content-type": "application/json" } : {}), ...headers },
-      body: hasBody
-        ? typeof inputs.body === "string"
-          ? (inputs.body as string)
-          : JSON.stringify(inputs.body)
-        : undefined,
-    });
+    const res = await safeFetch(
+      url,
+      {
+        method,
+        headers: { ...(hasBody ? { "content-type": "application/json" } : {}), ...headers },
+        body: hasBody
+          ? typeof inputs.body === "string"
+            ? (inputs.body as string)
+            : JSON.stringify(inputs.body)
+          : undefined,
+      },
+      deps.fetch,
+    );
     const text = await res.text();
     let body: unknown = text;
     try {
@@ -452,7 +524,16 @@ async function runSteps(
           return { results, failed: true, error: sub.error };
         }
       } else if (step.piece === "loop") {
-        const items = Array.isArray(inputs.items) ? inputs.items : [];
+        const allItems = Array.isArray(inputs.items) ? inputs.items : [];
+        // `items` is trigger-controlled; cap the fan-out so a huge payload can't
+        // spawn unbounded agent runs / http calls. Truncate loudly rather than
+        // silently, so the run trace shows work was dropped.
+        const items = allItems.slice(0, MAX_LOOP_ITERATIONS);
+        if (allItems.length > items.length) {
+          deps.log(
+            `loop: ${allItems.length} items exceeds cap ${MAX_LOOP_ITERATIONS}; processing first ${items.length} only`,
+          );
+        }
         const children: StepResult[] = [];
         let failed = false;
         let error: string | undefined;

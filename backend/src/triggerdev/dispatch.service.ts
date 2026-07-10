@@ -92,14 +92,30 @@ export async function dispatchTriggerRun(triggerRunId: string, attempt: number):
       },
     });
 
+    // Enqueue before metering; on queue failure fail the run closed (the outer
+    // catch fails the trigger) so we never leave a QUEUED run with no job.
+    try {
+      await enqueueRun(run.id, triggerRun.tenantId, config.RUN_DEFAULT_TIMEOUT_MS);
+    } catch (err) {
+      await prisma.run
+        .update({
+          where: { id: run.id },
+          data: {
+            status: RunStatus.FAILED,
+            errorMessage: "Could not queue the run (queue unavailable).",
+            finishedAt: new Date(),
+          },
+        })
+        .catch(() => undefined);
+      throw err;
+    }
+
     await recordUsage({
       tenantId: triggerRun.tenantId,
       meter: MeterKind.RUNS,
       quantity: 1,
       idempotencyKey: `run:${run.id}`,
     });
-
-    enqueueRun(run.id, triggerRun.tenantId, config.RUN_DEFAULT_TIMEOUT_MS);
     logger.info(
       { triggerRunId, runId: run.id, tenantId: triggerRun.tenantId, type: triggerRun.triggerType },
       "trigger dispatched to run pipeline"

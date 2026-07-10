@@ -587,19 +587,27 @@ export function enqueueWork(tenantId: string, label: string, work: () => Promise
     });
 }
 
-export function enqueueRun(
+/**
+ * Persists the run's job to the durable queue. Throws if the enqueue fails
+ * (e.g. Redis unreachable) so callers can fail the run CLOSED instead of
+ * leaving a QUEUED row that never executes and only clears at the next boot.
+ */
+export async function enqueueRun(
   runId: string,
   tenantId: string,
   timeoutMs: number,
   maxRounds?: number
-): void {
-  queue()
-    .add(
+): Promise<void> {
+  try {
+    await queue().add(
       `run:${runId}`,
       { kind: "run", runId, tenantId, timeoutMs, maxRounds },
       { ...JOB_OPTS, jobId: runJobId(runId) }
-    )
-    .catch((err) => logger.error({ err, tenantId, runId }, "failed to enqueue run"));
+    );
+  } catch (err) {
+    logger.error({ err, tenantId, runId }, "failed to enqueue run");
+    throw err;
+  }
 }
 
 /**
@@ -684,9 +692,21 @@ export async function reconcile(): Promise<void> {
 
   for (const run of active) {
     if (run.status === RunStatus.QUEUED) {
-      const job = await queue()
-        .getJob(runJobId(run.id))
-        .catch(() => null);
+      // Distinguish "job is genuinely gone" from "Redis errored transiently".
+      // Boot is exactly when Redis is flakiest; failing a QUEUED run on a
+      // lookup error would drop a still-durable job (the worker would later
+      // dequeue it and execute() would early-return on the now-FAILED status).
+      // On error, leave the run QUEUED for a later pass rather than lose it.
+      let job;
+      try {
+        job = await queue().getJob(runJobId(run.id));
+      } catch (err) {
+        logger.warn(
+          { err, runId: run.id },
+          "reconciliation: getJob failed (Redis?) — leaving QUEUED run untouched"
+        );
+        continue;
+      }
       if (job) {
         logger.info({ runId: run.id }, "reconciliation: queued run has a persisted job — kept");
         continue;

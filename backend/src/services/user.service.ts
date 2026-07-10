@@ -91,6 +91,13 @@ export async function registerUser(input: {
 
   const user = await prisma.$transaction(async (tx) => {
     const tenant = await tx.tenant.create({ data: { name: orgName, slug } });
+    // Provision an explicit FREE Subscription so quota enforcement reads a real
+    // plan row instead of falling back to an invisible `?? "FREE"`. This row is
+    // also what the Stripe webhook updates on checkout, so a paying signup has
+    // something to upgrade rather than a missing record.
+    await tx.subscription.create({
+      data: { tenantId: tenant.id, plan: "FREE", status: "ACTIVE", currentPeriodStart: new Date() },
+    });
     return tx.user.create({
       data: {
         tenantId: tenant.id,

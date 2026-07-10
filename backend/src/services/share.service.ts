@@ -5,21 +5,6 @@ import { notFound } from "../middleware/error";
 import { getRunTrace, type TraceNode } from "../trace/trace.service";
 
 const EVENTS_LIMIT = 2000;
-const MAX_PUBLIC_MSG = 280;
-
-/**
- * `RUN_PROGRESS.message` is free-text agent stdout (not a structured field), so
- * on the PUBLIC replay it's treated as untrusted narrative: secrets/PII are
- * best-effort redacted and the string is capped. The durable guarantee is the
- * cap + redaction here, not the agent's discipline.
- */
-function redactPublic(s: string): string {
-  return s
-    .replace(/\b(sk|pk|ghp|gho|xox[baprs])[-_][A-Za-z0-9]{8,}\b/g, "[redacted]")
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[email]")
-    .replace(/\b(?:\d[ -]?){13,19}\b/g, "[redacted]")
-    .slice(0, MAX_PUBLIC_MSG);
-}
 
 /** Mint (idempotently) an unguessable public replay token for a run. */
 export async function mintShareToken(tenantId: string, runId: string): Promise<string> {
@@ -73,7 +58,11 @@ function scrubPayload(type: RunEventType, payload: unknown): Record<string, unkn
     case "RUN_STARTED":
       return { agentType: p.agentType, model: p.model, kind: p.kind };
     case "RUN_PROGRESS":
-      return { message: redactPublic(String(p.message ?? "")) };
+      // `message` is free-text agent stdout — an unbounded secret/PII surface a
+      // redaction allowlist can't reliably cover. Dropped entirely on the
+      // auth-free public replay (the authenticated tenant replay keeps it). The
+      // event still appears as a progress tick, just without narrative text.
+      return {};
     case "LLM_CALL":
       return {
         provider: p.provider,
