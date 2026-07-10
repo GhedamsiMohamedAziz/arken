@@ -218,6 +218,15 @@ export async function ensureTenantInstance(tenantId: string): Promise<TenantInst
         Labels: { "arken.role": "activepieces", "arken.tenantId": tenantId },
         Env: [
           `AP_FRONTEND_URL=${baseUrl}`,
+          // Listen on the HOST port INSIDE the container too, so AP_FRONTEND_URL
+          // (http://localhost:<hostPort>) resolves from both the host (Arken's
+          // calls, OAuth redirects) AND from inside the container (the worker
+          // fetches its own API via AP_FRONTEND_URL when executing a piece).
+          // Default is 80; with the app on 80 but AP_FRONTEND_URL on the host
+          // port, every in-container piece execution hit ECONNREFUSED and the
+          // action failed with INTERNAL_ERROR ("finished without returning
+          // anything").
+          `AP_PORT=${hostPort}`,
           "AP_DB_TYPE=PGLITE",
           "AP_REDIS_TYPE=MEMORY",
           "AP_QUEUE_MODE=MEMORY",
@@ -230,9 +239,9 @@ export async function ensureTenantInstance(tenantId: string): Promise<TenantInst
           `AP_ENCRYPTION_KEY=${apSecret(tenantId, "enc").slice(0, 32)}`,
           `AP_JWT_SECRET=${apSecret(tenantId, "jwt")}`,
         ],
-        ExposedPorts: { "80/tcp": {} },
+        ExposedPorts: { [`${hostPort}/tcp`]: {} },
         HostConfig: {
-          PortBindings: { "80/tcp": [{ HostPort: String(hostPort) }] },
+          PortBindings: { [`${hostPort}/tcp`]: [{ HostPort: String(hostPort) }] },
           Mounts: [{ Type: "volume", Source: volume, Target: "/root/.activepieces" }],
           RestartPolicy: { Name: "unless-stopped" },
         },
