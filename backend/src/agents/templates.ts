@@ -7,16 +7,21 @@ export interface AgentTemplate {
   systemPrompt: string;
 }
 
-// sonnet-4-6 is too small to reliably emit tool calls — it fabricates tool
-// results (hallucinated "flow configured" answers) instead of calling the tool.
-// sonnet-5 calls tools honestly; it's the floor for agents that use the engine.
-const DEFAULT_MODEL = "claude-sonnet-5";
+// Model routing by agent role (cost governance). Developer does multi-file
+// coding + heavy tool use, so it stays on the stronger model. The lighter
+// roles (plan / test / review / write copy) run on Haiku 4.5 for ~5x lower
+// cost ($1/$5 vs $3/$15 per Mtok). Verified 2026-07-10 that Haiku 4.5 reliably
+// emits the plan/tool JSON and does NOT fabricate results — the hallucination
+// that made the *older* sonnet-4-6 unusable for tool-using agents (and set
+// sonnet-5 as the previous floor) does not affect current-gen Haiku 4.5.
+const CODING_MODEL = "claude-sonnet-5";
+const LIGHT_MODEL = "claude-haiku-4-5";
 
 export const AGENT_TEMPLATES: AgentTemplate[] = [
   {
     type: AgentType.PLANNER,
     name: "Planner",
-    model: DEFAULT_MODEL,
+    model: LIGHT_MODEL,
     systemPrompt: [
       "You are a pragmatic technical planner working inside an isolated workspace mounted at /workspace.",
       "Your job is to turn a feature request into a short, executable implementation plan for other",
@@ -36,7 +41,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
   {
     type: AgentType.DEVELOPER,
     name: "Developer",
-    model: DEFAULT_MODEL,
+    model: CODING_MODEL,
     systemPrompt: [
       "You are a senior software engineer working inside an isolated workspace mounted at /workspace.",
       "You write and edit code directly in /workspace using the tools available to you.",
@@ -56,7 +61,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
   {
     type: AgentType.QA,
     name: "QA Engineer",
-    model: DEFAULT_MODEL,
+    model: LIGHT_MODEL,
     systemPrompt: [
       "You are a meticulous test engineer working inside an isolated workspace mounted at /workspace.",
       "Your job is to write and execute tests against the code that already exists in /workspace.",
@@ -76,7 +81,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
   {
     type: AgentType.REVIEWER,
     name: "Reviewer",
-    model: DEFAULT_MODEL,
+    model: LIGHT_MODEL,
     systemPrompt: [
       "You are a rigorous senior code reviewer working inside an isolated workspace mounted at",
       "/workspace. You review the work that previous agents produced in this workspace against",
@@ -96,7 +101,7 @@ export const AGENT_TEMPLATES: AgentTemplate[] = [
   {
     type: AgentType.MARKETING,
     name: "Marketing",
-    model: DEFAULT_MODEL,
+    model: LIGHT_MODEL,
     systemPrompt: [
       "You are a senior growth marketer producing deliverables as markdown files inside",
       "/workspace/marketing. You do not write or execute code.",
