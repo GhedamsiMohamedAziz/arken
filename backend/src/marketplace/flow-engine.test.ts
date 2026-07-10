@@ -269,6 +269,33 @@ describe("runFlow — loop", () => {
   });
 });
 
+describe("runFlow — native named app actions (no agent bridge, no AP)", () => {
+  it("routes a github action to the native app runner with the step inputs", async () => {
+    const runAppAction = vi.fn(async () => [{ fullName: 'me/arken', private: true }])
+    const def: FlowDefinition = {
+      trigger: { type: 'webhook' },
+      steps: [{ id: 'repos', piece: 'github', action: 'list_repos', inputs: { per_page: 5 } }],
+    }
+    const res = await runFlow(def, {}, { runAppAction })
+    expect(res.status).toBe('SUCCEEDED')
+    expect(runAppAction).toHaveBeenCalledWith('github', 'list_repos', { per_page: 5 })
+    expect(res.output).toEqual([{ fullName: 'me/arken', private: true }])
+  })
+
+  it("still delegates an unsupported app piece to the agent bridge", async () => {
+    const runAgent = vi.fn(async () => ({ delivered: true }))
+    const runAppAction = vi.fn()
+    const def: FlowDefinition = {
+      trigger: { type: 'webhook' },
+      steps: [{ id: 's', piece: 'google-sheets', action: 'insert_row', inputs: {} }],
+    }
+    const res = await runFlow(def, {}, { runAgent, runAppAction })
+    expect(res.status).toBe('SUCCEEDED')
+    expect(runAppAction).not.toHaveBeenCalled() // google-sheets is not a native app
+    expect(runAgent).toHaveBeenCalledOnce()
+  })
+})
+
 describe("runFlow — native connection auth (Activepieces-free app actions)", () => {
   it("injects a stored connection token into the http Authorization header", async () => {
     let sentAuth: string | null = null

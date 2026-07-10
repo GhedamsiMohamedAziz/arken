@@ -85,6 +85,12 @@ export interface FlowEngineDeps {
    * tools use — so imported flows run WITHOUT Activepieces at runtime.
    */
   resolveConnectionToken?: (ref: string) => Promise<string | null>;
+  /**
+   * Runs a named native app action (e.g. github.create_issue) with the
+   * workspace's stored credential, returning the action's result. Lets a flow
+   * step bound to a native app run without the AP agent bridge.
+   */
+  runAppAction?: (provider: string, action: string, inputs: Record<string, unknown>) => Promise<unknown>;
 }
 
 interface ResolvedDeps {
@@ -92,7 +98,12 @@ interface ResolvedDeps {
   runAgent: (input: { agentId?: string; task: string; maxRounds?: number; ctx: FlowContext }) => Promise<unknown>;
   log: (message: string) => void;
   resolveConnectionToken: (ref: string) => Promise<string | null>;
+  runAppAction: (provider: string, action: string, inputs: Record<string, unknown>) => Promise<unknown>;
 }
+
+/** Apps with a native action runner (executeGitHubTool etc.) — a step bound to
+ *  one of these with an `action` runs natively instead of via the agent bridge. */
+const NATIVE_APP_PROVIDERS = new Set(["github", "slack", "google"]);
 
 function resolveDeps(deps: FlowEngineDeps): ResolvedDeps {
   return {
@@ -104,6 +115,11 @@ function resolveDeps(deps: FlowEngineDeps): ResolvedDeps {
       }),
     log: deps.log ?? (() => undefined),
     resolveConnectionToken: deps.resolveConnectionToken ?? (async () => null),
+    runAppAction:
+      deps.runAppAction ??
+      (async () => {
+        throw new Error("This step needs an app action runner, but none is configured.");
+      }),
   };
 }
 
@@ -482,6 +498,10 @@ async function runSteps(
           const r = await handler(inputs, ctx, deps);
           output = r.output;
           stop = Boolean(r.stop);
+        } else if (NATIVE_APP_PROVIDERS.has(step.piece) && step.action) {
+          // A named action on a natively-supported app (github/slack/google) →
+          // run it with the workspace's stored credential, no Activepieces.
+          output = await deps.runAppAction(step.piece, step.action, inputs);
         } else {
           // No native piece → delegate to an Arken agent (graceful degradation).
           output = await deps.runAgent({ task: describeUnimplementedStep(step, inputs), ctx });

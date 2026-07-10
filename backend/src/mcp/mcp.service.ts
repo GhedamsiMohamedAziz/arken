@@ -18,6 +18,7 @@ import { decryptSecret, encryptSecret } from "./crypto";
 import { providerFor } from "./oauth/github";
 import { TokenSet } from "./oauth/provider";
 import { McpClient, McpToolDef } from "./client";
+import { runProviderAction } from "./tools";
 
 const STATE_TTL_MS = 10 * 60 * 1000;
 const REMOTE_TYPES = new Set<MCPServerType>([
@@ -601,6 +602,28 @@ const CONNECTION_REF_TYPE: Record<string, MCPServerType> = {
   slack: MCPServerType.SLACK,
   google: MCPServerType.GOOGLE,
 };
+
+/**
+ * Runs a native app action (e.g. github.create_issue) for a workspace: resolves
+ * its stored token and dispatches to the shared provider executor. Lets the flow
+ * engine execute named app actions without Activepieces. Throws NOT_CONNECTED
+ * when the workspace has no connected account for the provider.
+ */
+export async function runWorkspaceAppAction(
+  tenantId: string,
+  workspaceId: string,
+  provider: string,
+  action: string,
+  inputs: Record<string, unknown>
+): Promise<unknown> {
+  const type = CONNECTION_REF_TYPE[provider.trim().toLowerCase()];
+  if (!type) throw new HttpError(422, "VALIDATION_ERROR", `No native runner for "${provider}".`);
+  const token = await resolveWorkspaceConnectionToken(tenantId, workspaceId, provider);
+  if (!token) {
+    throw new HttpError(409, "NOT_CONNECTED", `No connected "${provider}" account for this workspace.`);
+  }
+  return runProviderAction(type, token, action, inputs);
+}
 
 /**
  * Resolves a flow's `connection` ref (e.g. "github") to the workspace's stored
