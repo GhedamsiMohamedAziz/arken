@@ -141,9 +141,18 @@ function ShareControl({ runId }: { runId: string }) {
   }
 
   return (
-    <Card>
-      <CardContent className="flex flex-wrap items-center gap-3 py-4">
-        <LinkSimpleIcon className="text-muted-foreground size-4 shrink-0" />
+    <>
+      {copied && (
+        <div
+          role="status"
+          className="bg-foreground text-background fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full px-4 py-2 text-sm shadow-lg"
+        >
+          Link copied to clipboard
+        </div>
+      )}
+      <Card>
+        <CardContent className="flex flex-wrap items-center gap-3 py-4">
+          <LinkSimpleIcon className="text-muted-foreground size-4 shrink-0" />
         {token ? (
           <>
             <Input readOnly value={url} onFocus={(e) => e.currentTarget.select()} className="h-9 min-w-0 flex-1 font-mono text-xs" />
@@ -170,7 +179,8 @@ function ShareControl({ runId }: { runId: string }) {
             </Button>
           </>
         )}
-      </CardContent>
-    </Card>
+        </CardContent>
+      </Card>
+    </>
   )
 }
