@@ -71,6 +71,36 @@ function pieceForAction(action: ApAction): string {
   }
 }
 
+/**
+ * Auth'd apps whose generic `custom_api_call` action maps cleanly onto the
+ * native `http` piece with a `connection:` token — so an imported flow that
+ * hits, e.g., GitHub's REST API runs natively (no Activepieces at runtime).
+ * `baseUrl` resolves the relative endpoint AP stores.
+ */
+const NATIVE_HTTP_PROVIDERS: Record<string, { baseUrl: string; connection: string }> = {
+  github: { baseUrl: "https://api.github.com", connection: "github" },
+  slack: { baseUrl: "https://slack.com/api", connection: "slack" },
+};
+
+/** Convert an AP custom_api_call input into native `http` piece inputs. */
+function nativeHttpInputs(
+  provider: { baseUrl: string; connection: string },
+  input: Record<string, unknown>
+): Record<string, unknown> {
+  const raw = String(input.url ?? input.endpoint ?? "");
+  const url = /^https?:\/\//i.test(raw)
+    ? raw
+    : `${provider.baseUrl}${raw.startsWith("/") || raw === "" ? "" : "/"}${raw}`;
+  const out: Record<string, unknown> = {
+    url,
+    method: String(input.method ?? "GET").toUpperCase(),
+    connection: provider.connection,
+  };
+  if (input.body !== undefined) out.body = input.body;
+  if (input.headers && typeof input.headers === "object") out.headers = input.headers;
+  return out;
+}
+
 /** Best-effort extraction of the first branch condition into engine inputs. */
 function branchInputs(action: ApAction): Record<string, unknown> {
   const groups = action.settings?.conditions;
@@ -86,8 +116,21 @@ function branchInputs(action: ApAction): Record<string, unknown> {
 /** One AP action node → an Arken step (recursing into branch/loop sub-chains). */
 function actionToStep(node: ApAction, index: number): FlowStep {
   const piece = pieceForAction(node);
+  const id = node.name || `step_${index + 1}`;
+
+  // A generic REST call on an auth'd app → native http + connection (no AP).
+  const provider = NATIVE_HTTP_PROVIDERS[piece];
+  if (provider && node.settings?.actionName === "custom_api_call") {
+    return {
+      id,
+      name: node.displayName,
+      piece: "http",
+      inputs: nativeHttpInputs(provider, node.settings?.input ?? {}),
+    };
+  }
+
   const step: FlowStep = {
-    id: node.name || `step_${index + 1}`,
+    id,
     name: node.displayName,
     piece,
     action: node.settings?.actionName,
