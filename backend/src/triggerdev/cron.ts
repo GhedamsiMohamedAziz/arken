@@ -133,3 +133,24 @@ export function cronMatches(expr: string, date: Date, timeZone?: string): boolea
       (wall.weekday === 0 && fieldMatches(dow, 7, 0, 7)))
   );
 }
+
+/**
+ * Most recent minute strictly inside `(after, before)` that matches the cron,
+ * or null. Walks backward minute-by-minute (caller bounds the window), so a
+ * schedule whose fire minute was missed while the process was down can be
+ * detected and caught up. `after` is exclusive so an already-fired occurrence
+ * isn't re-detected.
+ */
+export function mostRecentMatch(
+  expr: string,
+  after: Date,
+  before: Date,
+  timeZone?: string
+): Date | null {
+  const start = new Date(before);
+  start.setSeconds(0, 0);
+  for (let m = new Date(start.getTime() - 60_000); m > after; m = new Date(m.getTime() - 60_000)) {
+    if (cronMatches(expr, m, timeZone)) return m;
+  }
+  return null;
+}

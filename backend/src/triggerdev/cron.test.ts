@@ -3,12 +3,36 @@
  * scheduler. Pure logic — no DB, no Trigger.dev.
  */
 import { describe, expect, it } from "vitest";
-import { cronMatches, isValidCron } from "./cron";
+import { cronMatches, isValidCron, mostRecentMatch } from "./cron";
 
 // Local-time date helper: cronMatches uses getMinutes()/getHours()/getDay().
 // 2026-07-05 is a Sunday.
 const at = (y: number, mo: number, d: number, h: number, mi: number) =>
   new Date(y, mo - 1, d, h, mi, 0, 0);
+
+describe("mostRecentMatch (missed-schedule catch-up)", () => {
+  // A weekday 08:45 digest (local time).
+  const cron = "45 8 * * 1-5"; // 2026-07-06 is a Monday
+
+  it("finds a missed occurrence when the process was down at fire time", () => {
+    // lastFired 08:00, now 08:50 → the 08:45 fire was missed.
+    const missed = mostRecentMatch(cron, at(2026, 7, 6, 8, 0), at(2026, 7, 6, 8, 50));
+    expect(missed?.getTime()).toBe(at(2026, 7, 6, 8, 45).getTime());
+  });
+
+  it("returns null when the occurrence already fired (after >= fire minute)", () => {
+    expect(mostRecentMatch(cron, at(2026, 7, 6, 8, 46), at(2026, 7, 6, 8, 50))).toBeNull();
+  });
+
+  it("returns null when no occurrence falls in the window", () => {
+    expect(mostRecentMatch(cron, at(2026, 7, 6, 9, 0), at(2026, 7, 6, 9, 30))).toBeNull();
+  });
+
+  it("does not fire on a weekend (cron respects the day-of-week field)", () => {
+    // 2026-07-05 is Sunday.
+    expect(mostRecentMatch(cron, at(2026, 7, 5, 8, 0), at(2026, 7, 5, 9, 0))).toBeNull();
+  });
+});
 
 describe("isValidCron", () => {
   it("accepts common valid expressions", () => {
