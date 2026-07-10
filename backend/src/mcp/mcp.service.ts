@@ -627,6 +627,64 @@ export async function resolveWorkspaceConnectionToken(
   }
 }
 
+/**
+ * Connect a remote MCP server (github/slack/google) directly from a Personal
+ * Access Token / bearer token — no browser OAuth. Stores it in the same
+ * MCPConnection store the OAuth flow uses, so native tools AND native flows
+ * (via resolveWorkspaceConnectionToken) can use it immediately. For GitHub the
+ * token is validated against the API and its scopes captured.
+ */
+export async function connectServerWithToken(
+  tenantId: string,
+  serverId: string,
+  token: string
+): Promise<PublicMCPServer> {
+  const server = await getServer(tenantId, serverId);
+  if (!REMOTE_TYPES.has(server.type)) {
+    throw new HttpError(422, "VALIDATION_ERROR", `"${server.name}" does not use a token connection.`);
+  }
+
+  let scopes: string[] = [];
+  if (server.type === MCPServerType.GITHUB) {
+    const res = await fetch("https://api.github.com/user", {
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: "application/vnd.github+json",
+        "user-agent": "arken-agent-platform/1.0",
+      },
+    });
+    if (!res.ok) {
+      throw new HttpError(422, "INVALID_TOKEN", `GitHub rejected the token (HTTP ${res.status}).`);
+    }
+    scopes = (res.headers.get("x-oauth-scopes") ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  await prisma.mCPConnection.upsert({
+    where: { mcpServerId: server.id },
+    create: {
+      tenantId,
+      mcpServerId: server.id,
+      status: MCPConnectionStatus.CONNECTED,
+      accessTokenEnc: encryptSecret(token),
+      scopes,
+    },
+    update: {
+      status: MCPConnectionStatus.CONNECTED,
+      accessTokenEnc: encryptSecret(token),
+      refreshTokenEnc: null,
+      expiresAt: null,
+      scopes,
+      codeVerifierEnc: null,
+      oauthState: null,
+      lastError: null,
+    },
+  });
+  return toPublicServer(await getServer(tenantId, serverId));
+}
+
 export async function disconnectServer(tenantId: string, serverId: string): Promise<void> {
   const server = await getServer(tenantId, serverId);
   const connection = server.connection;
