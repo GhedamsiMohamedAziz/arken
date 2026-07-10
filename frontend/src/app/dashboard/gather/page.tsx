@@ -984,9 +984,6 @@ function PixelAgentsOffice({
       }
       return
     }
-    if (process.env.NODE_ENV !== 'production') {
-      console.log('[OpenCodeOffice] → iframe', m.type, m.id ?? '', msg)
-    }
     win.postMessage(msg, '*')
   }, [])
 
@@ -994,13 +991,7 @@ function PixelAgentsOffice({
   useEffect(() => {
     const onMsg = (e: MessageEvent) => {
       const t = (e.data as { type?: string } | null)?.type
-      if (process.env.NODE_ENV !== 'production' && typeof t === 'string' && t.startsWith('pixel-agents:')) {
-        console.log('[OpenCodeOffice] ← iframe', t, e.data)
-      }
       if (t === 'pixel-agents:ready') {
-        if (process.env.NODE_ENV !== 'production') {
-          console.log('[OpenCodeOffice] office READY — will push initial state')
-        }
         setOfficeReady(true)
       }
       // Click-through: the office sends back the ORIGINAL host agent id string.
@@ -1026,12 +1017,6 @@ function PixelAgentsOffice({
   // Push the live model into the iframe whenever it changes (and on ready).
   useEffect(() => {
     if (!officeReady) return
-    if (process.env.NODE_ENV !== 'production') {
-      console.log(
-        `[OpenCodeOffice] sync: ${model.length} agent(s)`,
-        model.map((w) => `${w.name}=${w.state}${w.tool ? `(${w.tool})` : ''}`),
-      )
-    }
     if (process.env.NODE_ENV !== 'production' && model.length === 0) {
       console.warn('[OpenCodeOffice] no agents in model — office will be empty (check listAgents / workspace)')
     }
@@ -1063,9 +1048,6 @@ function PixelAgentsOffice({
       activeVisits.add(edge.key)
       if (!sentVisits.current.has(edge.key)) {
         sentVisits.current.add(edge.key)
-        if (process.env.NODE_ENV !== 'production') {
-          console.log(`[OpenCodeOffice] delegation: ${edge.from} → ${edge.to} (walk-over)`)
-        }
         post({ type: 'pixel-agents:visitAgent', id: edge.from, targetId: edge.to })
       }
     }
