@@ -50,9 +50,18 @@ function parseError(text: string): string | undefined {
   }
 }
 
+// crypto.randomUUID only exists in secure contexts (HTTPS/localhost); fall back
+// so building a flow over plain http://<lan-ip> doesn't throw.
+function shortId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().slice(0, 8)
+  }
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+}
+
 export function blankStep(piece = 'log'): EditStep {
   return {
-    id: `step-${crypto.randomUUID().slice(0, 8)}`,
+    id: `step-${shortId()}`,
     name: 'New step',
     piece,
     inputsText: piece === 'log' ? '{\n  "message": "hello"\n}' : '{}',

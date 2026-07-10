@@ -332,6 +332,11 @@ function CockpitPageInner() {
       .catch((e) => setError(e instanceof Error ? e.message : 'Failed to load workspaces'))
   }, [])
 
+  // Latest selected workspace — set in the poll effect below. `load` closes over
+  // a fixed workspaceId, so a response that lands after the user switched
+  // workspaces is dropped instead of writing the old workspace's data.
+  const latestWsRef = useRef(workspaceId)
+
   const load = useCallback(async () => {
     if (!workspaceId) return
     try {
@@ -342,6 +347,7 @@ function CockpitPageInner() {
         phase2Api.listMcpServers(workspaceId),
         platformApi.costSummary({ groupBy: 'agent' }).catch(() => null),
       ])
+      if (latestWsRef.current !== workspaceId) return // stale: workspace switched
       setAgents(agentsRes.agents)
       setRuns(runsRes.runs)
       setExecutions(execRes.executions)
@@ -386,6 +392,7 @@ function CockpitPageInner() {
     if (!workspaceId) return
     let active = true
     firstLoad.current = true
+    latestWsRef.current = workspaceId
     ;(async () => {
       if (active) await load()
     })()

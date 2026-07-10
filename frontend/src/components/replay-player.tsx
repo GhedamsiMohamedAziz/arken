@@ -35,15 +35,21 @@ export function ReplayPlayer({ events, autoPlay = true }: { events: RunEvent[]; 
   const stageRef = useRef<HTMLDivElement>(null)
 
   const { schedule, total } = useMemo(() => {
+    // Tolerate unparseable timestamps: a NaN would poison `acc`/`total` and stop
+    // the whole player. Fall back to 0 so pacing degrades to the min gap.
+    const ms = (iso: string) => {
+      const t = Date.parse(iso)
+      return Number.isFinite(t) ? t : 0
+    }
     const evs = [...events].sort((a, b) => {
-      const t = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+      const t = ms(a.createdAt) - ms(b.createdAt)
       return t !== 0 ? t : a.seq - b.seq
     })
     const sched: { event: RunEvent; at: number }[] = []
     let acc = 0
     for (let i = 0; i < evs.length; i++) {
       if (i > 0) {
-        const gap = new Date(evs[i].createdAt).getTime() - new Date(evs[i - 1].createdAt).getTime()
+        const gap = ms(evs[i].createdAt) - ms(evs[i - 1].createdAt)
         acc += Math.min(Math.max(gap, MIN_GAP_MS), MAX_GAP_MS)
       }
       sched.push({ event: evs[i], at: acc })

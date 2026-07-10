@@ -151,10 +151,17 @@ export async function listFlowRuns(tenantId: string, flowId: string) {
  */
 export async function deleteFlow(tenantId: string, flowId: string): Promise<void> {
   await getFlow(tenantId, flowId); // tenant-scoped 404 if not ours
-  await prisma.triggerHook.updateMany({ where: { tenantId, flowId }, data: { flowId: null } });
-  await prisma.triggerSchedule.updateMany({ where: { tenantId, flowId }, data: { flowId: null } });
-  await prisma.flow.delete({ where: { id: flowId } });
+  // One transaction so a failed delete can't leave hooks/schedules detached
+  // (flowId null) while the flow row still exists.
+  await prisma.$transaction([
+    prisma.triggerHook.updateMany({ where: { tenantId, flowId }, data: { flowId: null } }),
+    prisma.triggerSchedule.updateMany({ where: { tenantId, flowId }, data: { flowId: null } }),
+    prisma.flow.delete({ where: { id: flowId } }),
+  ]);
 }
+
+const MAX_FLOW_STEPS = 200; // total across the whole tree
+const MAX_FLOW_DEPTH = 5; // branch/loop nesting
 
 /** Rejects a malformed flow definition before it reaches the engine. */
 function assertValidDefinition(def: FlowDefinition): void {
@@ -164,29 +171,40 @@ function assertValidDefinition(def: FlowDefinition): void {
   if (!Array.isArray(def.steps) || def.steps.length === 0) {
     throw new HttpError(400, "INVALID_FLOW", "A flow needs at least one step.");
   }
-  // Top-level step ids must be unique; every step (incl. branch/loop children)
-  // needs a non-empty id and piece.
-  const topIds = new Set<string>();
-  const walk = (steps: FlowStep[], top: boolean): void => {
-    for (const s of steps) {
+  // Every step (incl. branch/loop children, at any depth) needs a non-empty id
+  // and piece; ids must be unique across the WHOLE tree (they share one
+  // `ctx.steps` namespace at runtime), and nested groups must be real arrays.
+  // Depth + total-count caps stop a hostile definition from overflowing the
+  // recursion or the engine.
+  const ids = new Set<string>();
+  let total = 0;
+  const walk = (steps: unknown, depth: number): void => {
+    if (!Array.isArray(steps)) {
+      throw new HttpError(400, "INVALID_FLOW", "Step groups must be arrays.");
+    }
+    if (depth > MAX_FLOW_DEPTH) {
+      throw new HttpError(400, "INVALID_FLOW", `Steps nest too deep (max ${MAX_FLOW_DEPTH}).`);
+    }
+    for (const s of steps as FlowStep[]) {
+      if (++total > MAX_FLOW_STEPS) {
+        throw new HttpError(400, "INVALID_FLOW", `A flow can have at most ${MAX_FLOW_STEPS} steps.`);
+      }
       if (!s || typeof s.id !== "string" || s.id.trim() === "") {
         throw new HttpError(400, "INVALID_FLOW", "Every step needs an id.");
       }
       if (typeof s.piece !== "string" || s.piece.trim() === "") {
         throw new HttpError(400, "INVALID_FLOW", `Step "${s.id}" needs a piece.`);
       }
-      if (top) {
-        if (topIds.has(s.id)) {
-          throw new HttpError(400, "INVALID_FLOW", `Duplicate step id "${s.id}".`);
-        }
-        topIds.add(s.id);
+      if (ids.has(s.id)) {
+        throw new HttpError(400, "INVALID_FLOW", `Duplicate step id "${s.id}".`);
       }
-      if (s.branches?.whenTrue) walk(s.branches.whenTrue, false);
-      if (s.branches?.whenFalse) walk(s.branches.whenFalse, false);
-      if (s.loop) walk(s.loop, false);
+      ids.add(s.id);
+      if (s.branches?.whenTrue !== undefined) walk(s.branches.whenTrue, depth + 1);
+      if (s.branches?.whenFalse !== undefined) walk(s.branches.whenFalse, depth + 1);
+      if (s.loop !== undefined) walk(s.loop, depth + 1);
     }
   };
-  walk(def.steps, true);
+  walk(def.steps, 0);
 }
 
 /** Build a brand-new flow from scratch (not from a template). */

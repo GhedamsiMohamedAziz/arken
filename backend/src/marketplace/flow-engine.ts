@@ -159,10 +159,59 @@ function evalCondition(first: unknown, operator: string, second: unknown): boole
 function getIn(obj: unknown, path: string): unknown {
   let cur: unknown = obj;
   for (const part of path.split(".")) {
+    // Block prototype-chain walks (read-only, but avoids leaking builtins).
+    if (part === "__proto__" || part === "constructor" || part === "prototype") return undefined;
     if (cur && typeof cur === "object") cur = (cur as Record<string, unknown>)[part];
     else return undefined;
   }
   return cur;
+}
+
+/**
+ * SSRF guard for the `http` piece (defense-in-depth). Flows are ADMIN-authored,
+ * but URLs are runtime-interpolated from trigger/step data, so block the obvious
+ * internal targets — loopback, private ranges, link-local (incl. cloud metadata
+ * 169.254.169.254), and internal-only hostnames. Not a full DNS-rebinding
+ * defence; pair with network egress controls for that.
+ */
+function assertSafeHttpUrl(raw: string): void {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error("http step: invalid url");
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error("http step: only http(s) urls are allowed");
+  }
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".local") ||
+    host === "metadata.google.internal"
+  ) {
+    throw new Error("http step: blocked internal host");
+  }
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    if (
+      a === 0 ||
+      a === 127 ||
+      a === 10 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      throw new Error("http step: blocked private/loopback address");
+    }
+  }
+  if (host === "::1" || host.startsWith("fe80") || host.startsWith("fc") || host.startsWith("fd")) {
+    throw new Error("http step: blocked private/loopback address");
+  }
 }
 
 type PieceHandler = (
@@ -244,7 +293,7 @@ const PIECES: Record<string, PieceHandler> = {
         result = b === 0 ? NaN : a / b;
         break;
       case "modulo":
-        result = a % b;
+        result = b === 0 ? NaN : a % b;
         break;
       default:
         result = a + b;
@@ -293,6 +342,7 @@ const PIECES: Record<string, PieceHandler> = {
   http: async (inputs, _ctx, deps) => {
     const url = String(inputs.url ?? "");
     if (!url) throw new Error("http step requires a url");
+    assertSafeHttpUrl(url);
     const method = String(inputs.method ?? "GET").toUpperCase();
     const headers = (inputs.headers as Record<string, string> | undefined) ?? {};
     const hasBody = inputs.body !== undefined && method !== "GET" && method !== "HEAD";

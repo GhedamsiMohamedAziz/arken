@@ -35,10 +35,12 @@ runsRouter.post("/:id/cancel", async (req: AuthedRequest, res: Response) => {
 
 /* ---------- Public replay share link (D2) ---------- */
 
-// Any member can see whether a run is shared (to render the current state).
+// Any member can see WHETHER a run is shared, but only ADMIN+ (who can
+// mint/revoke) may read the raw token — it's an unauthenticated capability.
 runsRouter.get("/:id/share", async (req: AuthedRequest, res: Response) => {
   const token = await getShareToken(req.auth!.tenantId, String(req.params.id));
-  res.json({ token });
+  const isAdmin = req.auth!.role === Role.ADMIN || req.auth!.role === Role.OWNER;
+  res.json({ shared: !!token, token: isAdmin ? token : undefined });
 });
 
 // Minting / revoking a public link is an ADMIN+ action.

@@ -183,22 +183,35 @@ async function runExecution(
     },
   });
 
-  // On resume/retry, already-succeeded steps are skipped and the chained
-  // {{previous.output}} is rebuilt from the last succeeded step run.
+  // On resume/retry, already-succeeded steps are skipped. Keep each done step's
+  // OUTPUT keyed by order so the chained {{previous.output}} can be rebuilt
+  // POSITIONALLY — a conditional step (C4) may have skipped a middle step, so
+  // doneOrders isn't necessarily a contiguous prefix and a single "last output"
+  // seed would make later conditional steps re-evaluate against the wrong value.
   const doneOrders = new Set<number>();
+  const doneOutputs = new Map<number, string>();
   if (continuing) {
     const doneRuns = await prisma.run.findMany({
       where: { workflowExecutionId: executionId, status: RunStatus.SUCCEEDED },
-      select: { stepOrder: true },
+      select: { stepOrder: true, output: true },
     });
-    for (const r of doneRuns) if (r.stepOrder !== null) doneOrders.add(r.stepOrder);
+    for (const r of doneRuns)
+      if (r.stepOrder !== null) {
+        doneOrders.add(r.stepOrder);
+        doneOutputs.set(r.stepOrder, r.output ?? "");
+      }
   }
 
   try {
-    let previousOutput = continuing ? await lastStepOutput(executionId) : "";
+    let previousOutput = "";
 
     for (const step of steps) {
-      if (doneOrders.has(step.order)) continue;
+      if (doneOrders.has(step.order)) {
+        // Rebuild the chain as we pass a done step so every later step (incl.
+        // conditional ones) sees the same previous output it saw originally.
+        previousOutput = doneOutputs.get(step.order) ?? previousOutput;
+        continue;
+      }
 
       // Conditional step (C4): skip when the predicate is false; the chained
       // {{previous.output}} carries through unchanged to the next step.

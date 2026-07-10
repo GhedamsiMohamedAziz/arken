@@ -89,9 +89,13 @@ export function ProfileForm() {
     }
   }
 
-  const [prevUser, setPrevUser] = useState<typeof user>(null)
-  if (user !== prevUser) {
-    setPrevUser(user)
+  // Seed the fields from the user, but key on the user ID — not object identity
+  // — so an avatar/cover upload (which returns a fresh user object with the same
+  // id) doesn't clobber unsaved edits to the text fields.
+  const [prevUserId, setPrevUserId] = useState<string | null>(null)
+  const userId = user?.id ?? null
+  if (userId !== prevUserId) {
+    setPrevUserId(userId)
     if (user) {
       setName(user.name)
       setEmail(user.email)

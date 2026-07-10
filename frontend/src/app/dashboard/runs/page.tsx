@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { Suspense, useCallback, useEffect, useState } from 'react'
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import {
   ArrowClockwiseIcon,
@@ -77,8 +77,14 @@ function RunsPageInner() {
     [router, pathname, searchParams],
   )
 
+  // Latest query key — set in the load effect below. `load` (used by the poll
+  // and pagination) closes over a fixed workspace/filter, so a response that
+  // lands after the query changed is dropped instead of overwriting fresh rows.
+  const latestKeyRef = useRef(`${workspaceId ?? ''}:${statusFilter}`)
+
   const load = useCallback(
     async (cursor?: string) => {
+      const myKey = `${workspaceId ?? ''}:${statusFilter}`
       try {
         const res = await platformApi.listRuns({
           workspaceId,
@@ -86,11 +92,14 @@ function RunsPageInner() {
           cursor,
           limit: 20,
         })
+        if (latestKeyRef.current !== myKey) return // stale: workspace/filter changed
         setRuns((prev) => (cursor && prev ? [...prev, ...res.runs] : res.runs))
         setNextCursor(res.nextCursor)
         setError(null)
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to load runs.')
+        if (latestKeyRef.current === myKey) {
+          setError(err instanceof Error ? err.message : 'Unable to load runs.')
+        }
       }
     },
     [statusFilter, workspaceId],
@@ -109,6 +118,7 @@ function RunsPageInner() {
   // callback after await, and a cancel flag drops a stale response if the
   // workspace/filter changes mid-flight.
   useEffect(() => {
+    latestKeyRef.current = `${workspaceId ?? ''}:${statusFilter}`
     let active = true
     platformApi
       .listRuns({

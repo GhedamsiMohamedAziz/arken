@@ -105,7 +105,7 @@ function ShareControl({ runId }: { runId: string }) {
     let active = true
     phase2Api
       .getRunShareToken(runId)
-      .then((r) => active && setToken(r.token))
+      .then((r) => active && setToken(r.token ?? null))
       .catch(() => {})
     return () => {
       active = false

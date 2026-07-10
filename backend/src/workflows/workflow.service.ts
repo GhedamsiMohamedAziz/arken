@@ -175,33 +175,36 @@ export async function updateWorkflow(
 ): Promise<PublicWorkflow> {
   const wf = await getWorkflow(tenantId, id); // 404 cross-tenant
 
-  // Executions read the workflow's steps live (incl. on resume), so replacing
-  // them while a run is in flight would corrupt it. Block until all are terminal.
-  if (input.steps) {
-    const active = await prisma.workflowExecution.count({
-      where: {
-        workflowId: wf.id,
-        status: {
-          in: [
-            WorkflowExecutionStatus.PENDING,
-            WorkflowExecutionStatus.RUNNING,
-            WorkflowExecutionStatus.WAITING_APPROVAL,
-          ],
-        },
-      },
-    });
-    if (active > 0) {
-      throw new HttpError(
-        409,
-        "CONFLICT",
-        "This workflow has a run in progress — wait for it to finish before editing its steps."
-      );
-    }
-    validateSteps(input.steps);
-  }
+  if (input.steps) validateSteps(input.steps); // pure — outside the transaction
 
   try {
     const updated = await prisma.$transaction(async (tx) => {
+      // Executions read the workflow's steps live (incl. on resume), so replacing
+      // them while a run is in flight would corrupt it. The active-execution
+      // check is INSIDE the transaction with the step swap so they can't
+      // interleave (a fully race-free guard would also row-lock the workflow on
+      // the execution-create path — noted as a follow-up).
+      if (input.steps) {
+        const active = await tx.workflowExecution.count({
+          where: {
+            workflowId: wf.id,
+            status: {
+              in: [
+                WorkflowExecutionStatus.PENDING,
+                WorkflowExecutionStatus.RUNNING,
+                WorkflowExecutionStatus.WAITING_APPROVAL,
+              ],
+            },
+          },
+        });
+        if (active > 0) {
+          throw new HttpError(
+            409,
+            "CONFLICT",
+            "This workflow has a run in progress — wait for it to finish before editing its steps."
+          );
+        }
+      }
       await tx.workflow.update({
         where: { id: wf.id },
         data: {

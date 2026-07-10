@@ -303,6 +303,7 @@ function GatherPageInner() {
     setPaused(false)
     setFrozenEvents(null)
     setSrcSel(null)
+    setRouteMap({}) // drop the previous workspace's semantic-routing chips
   }
 
   /* Poll the real intake surface + manage SSE subscriptions per workspace. */

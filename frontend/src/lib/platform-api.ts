@@ -412,7 +412,7 @@ export const phase2Api = {
   },
 
   /* ---------- Public replay share links (D2) ---------- */
-  getRunShareToken(runId: string): Promise<{ token: string | null }> {
+  getRunShareToken(runId: string): Promise<{ shared: boolean; token?: string | null }> {
     return request(`/api/runs/${runId}/share`)
   },
   mintRunShare(runId: string): Promise<{ token: string }> {
