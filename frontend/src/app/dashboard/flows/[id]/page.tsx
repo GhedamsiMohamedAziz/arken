@@ -10,6 +10,7 @@ import {
   CircleNotchIcon,
   LightningIcon,
   MinusCircleIcon,
+  PencilSimpleIcon,
   PlayIcon,
   TrashIcon,
   WarningCircleIcon,
@@ -222,6 +223,12 @@ export default function FlowDetailPage() {
             )}
           </div>
           <div className="flex items-center gap-2">
+            <Button variant="outline" asChild disabled={!flow}>
+              <Link href={`/dashboard/flows/${flowId}/edit`}>
+                <PencilSimpleIcon />
+                Edit
+              </Link>
+            </Button>
             <AlertDialog>
               <AlertDialogTrigger asChild>
                 <Button variant="outline" size="icon" disabled={!flow || uninstalling} aria-label="Uninstall flow">

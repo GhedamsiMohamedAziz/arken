@@ -1150,6 +1150,11 @@ export interface FlowStepDef {
   name?: string
   piece: string
   action?: string
+  inputs?: Record<string, unknown>
+  /** branch sub-steps (piece: "branch") */
+  branches?: { whenTrue?: FlowStepDef[]; whenFalse?: FlowStepDef[] }
+  /** loop body (piece: "loop") */
+  loop?: FlowStepDef[]
 }
 
 export interface FlowDefinition {
@@ -1249,5 +1254,11 @@ export const marketplaceApi = {
   },
   deleteFlow(id: string): Promise<{ message: string }> {
     return request(`/api/marketplace/flows/${id}`, { method: 'DELETE' })
+  },
+  updateFlow(
+    id: string,
+    patch: { name?: string; description?: string | null; definition?: FlowDefinition },
+  ): Promise<{ flow: FlowDetail }> {
+    return request(`/api/marketplace/flows/${id}`, { method: 'PATCH', body: JSON.stringify(patch) })
   },
 }

@@ -14,7 +14,9 @@ import {
   listFlows,
   listTemplates,
   runFlowNow,
+  updateFlow,
 } from "./service";
+import type { FlowDefinition } from "./flow-engine";
 
 export const marketplaceRouter = Router();
 marketplaceRouter.use(requireAuth);
@@ -81,6 +83,27 @@ marketplaceRouter.delete(
   async (req: AuthedRequest, res: Response) => {
     await deleteFlow(req.auth!.tenantId, String(req.params.id));
     res.json({ message: "Flow uninstalled." });
+  },
+);
+
+const UpdateFlowSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  description: z.string().max(2000).nullable().optional(),
+  // Shape is validated in the service (assertValidDefinition) against the engine.
+  definition: z.unknown().optional(),
+});
+
+marketplaceRouter.patch(
+  "/flows/:id",
+  requireRole(Role.ADMIN),
+  validateBody(UpdateFlowSchema),
+  async (req: AuthedRequest, res: Response) => {
+    const flow = await updateFlow(req.auth!.tenantId, String(req.params.id), {
+      name: req.body.name,
+      description: req.body.description,
+      definition: req.body.definition as FlowDefinition | undefined,
+    });
+    res.json({ flow });
   },
 );
 

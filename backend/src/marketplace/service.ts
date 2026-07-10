@@ -4,7 +4,7 @@ import { prisma } from "../prisma";
 import { logger } from "../logger";
 import { HttpError, notFound } from "../middleware/error";
 import { createRun } from "../services/run.service";
-import { runFlow, type FlowContext, type FlowDefinition } from "./flow-engine";
+import { runFlow, type FlowContext, type FlowDefinition, type FlowStep } from "./flow-engine";
 
 /* ---------- catalog reads ---------- */
 
@@ -154,6 +154,57 @@ export async function deleteFlow(tenantId: string, flowId: string): Promise<void
   await prisma.triggerHook.updateMany({ where: { tenantId, flowId }, data: { flowId: null } });
   await prisma.triggerSchedule.updateMany({ where: { tenantId, flowId }, data: { flowId: null } });
   await prisma.flow.delete({ where: { id: flowId } });
+}
+
+/** Rejects a malformed flow definition before it reaches the engine. */
+function assertValidDefinition(def: FlowDefinition): void {
+  if (!def || typeof def !== "object" || !def.trigger) {
+    throw new HttpError(400, "INVALID_FLOW", "A flow needs a trigger.");
+  }
+  if (!Array.isArray(def.steps) || def.steps.length === 0) {
+    throw new HttpError(400, "INVALID_FLOW", "A flow needs at least one step.");
+  }
+  // Top-level step ids must be unique; every step (incl. branch/loop children)
+  // needs a non-empty id and piece.
+  const topIds = new Set<string>();
+  const walk = (steps: FlowStep[], top: boolean): void => {
+    for (const s of steps) {
+      if (!s || typeof s.id !== "string" || s.id.trim() === "") {
+        throw new HttpError(400, "INVALID_FLOW", "Every step needs an id.");
+      }
+      if (typeof s.piece !== "string" || s.piece.trim() === "") {
+        throw new HttpError(400, "INVALID_FLOW", `Step "${s.id}" needs a piece.`);
+      }
+      if (top) {
+        if (topIds.has(s.id)) {
+          throw new HttpError(400, "INVALID_FLOW", `Duplicate step id "${s.id}".`);
+        }
+        topIds.add(s.id);
+      }
+      if (s.branches?.whenTrue) walk(s.branches.whenTrue, false);
+      if (s.branches?.whenFalse) walk(s.branches.whenFalse, false);
+      if (s.loop) walk(s.loop, false);
+    }
+  };
+  walk(def.steps, true);
+}
+
+/** Edit an installed flow's name/description/definition. */
+export async function updateFlow(
+  tenantId: string,
+  flowId: string,
+  input: { name?: string; description?: string | null; definition?: FlowDefinition }
+) {
+  await getFlow(tenantId, flowId); // tenant-scoped 404 if not ours
+  if (input.definition) assertValidDefinition(input.definition);
+  return prisma.flow.update({
+    where: { id: flowId },
+    data: {
+      ...(input.name !== undefined ? { name: input.name } : {}),
+      ...(input.description !== undefined ? { description: input.description } : {}),
+      ...(input.definition ? { definition: input.definition as unknown as Prisma.InputJsonValue } : {}),
+    },
+  });
 }
 
 /* ---------- execution ---------- */
