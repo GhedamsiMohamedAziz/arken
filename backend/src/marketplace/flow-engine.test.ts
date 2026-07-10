@@ -95,6 +95,37 @@ describe("runFlow", () => {
     expect(res.output).toEqual({ status: 201, body: { ok: true } });
   });
 
+  it("http returns non-2xx status WITHOUT failing (flows can branch on status)", async () => {
+    const fakeFetch = (async () =>
+      new Response("nope", { status: 404 })) as unknown as typeof fetch;
+    const def: FlowDefinition = {
+      trigger: { type: "webhook" },
+      steps: [{ id: "post", piece: "http", inputs: { url: "https://slack.test/hook", method: "POST", body: { t: 1 } } }],
+    };
+    const res = await runFlow(def, {}, { fetch: fakeFetch });
+    expect(res.status).toBe("SUCCEEDED");
+    expect(res.output).toEqual({ status: 404, body: "nope" });
+  });
+
+  it("http with failOnError FAILS the flow on 4xx/5xx (loud integration failure)", async () => {
+    const fakeFetch = (async () =>
+      new Response("forbidden", { status: 403 })) as unknown as typeof fetch;
+    const def: FlowDefinition = {
+      trigger: { type: "webhook" },
+      steps: [
+        { id: "post", piece: "http", inputs: { url: "https://api.github.test/x", method: "POST", body: {}, failOnError: true } },
+        { id: "after", piece: "log", inputs: { message: "unreachable" } },
+      ],
+    };
+    const log = vi.fn();
+    const res = await runFlow(def, {}, { fetch: fakeFetch, log });
+    expect(res.status).toBe("FAILED");
+    expect(res.error).toContain("403");
+    expect(res.steps[0].status).toBe("FAILED");
+    expect(res.steps[1].status).toBe("SKIPPED");
+    expect(log).not.toHaveBeenCalledWith("unreachable");
+  });
+
   it("delegates an unimplemented piece to the agent bridge", async () => {
     let agentTask = "";
     const runAgent = vi.fn(async (input: { agentId?: string; task: string }) => {

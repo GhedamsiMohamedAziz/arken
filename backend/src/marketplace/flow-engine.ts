@@ -362,6 +362,12 @@ const PIECES: Record<string, PieceHandler> = {
     } catch {
       // non-JSON response — keep the text
     }
+    // Opt-in loud failure: a step that POSTs to Slack/GitHub/etc. should FAIL
+    // the flow on a 4xx/5xx instead of reporting a phantom success. Off by
+    // default so flows that branch on `status` (e.g. healthchecks) still work.
+    if (inputs.failOnError && res.status >= 400) {
+      throw new Error(`http step: ${method} ${new URL(url).host} returned ${res.status}`);
+    }
     return { output: { status: res.status, body } };
   },
 

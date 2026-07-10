@@ -4,6 +4,7 @@ import { prisma } from "../prisma";
 import { logger } from "../logger";
 import { HttpError, notFound } from "../middleware/error";
 import { createRun } from "../services/run.service";
+import { notifyWorkspaceOwner } from "../services/notification.service";
 import { runFlow, type FlowContext, type FlowDefinition, type FlowStep } from "./flow-engine";
 
 /* ---------- catalog reads ---------- */
@@ -299,7 +300,7 @@ export async function runFlowNow(tenantId: string, flowId: string, trigger: unkn
     log: (msg) => logger.info({ flowId: flow.id }, `[flow] ${msg}`),
   });
 
-  return prisma.flowRun.update({
+  const flowRun = await prisma.flowRun.update({
     where: { id: started.id },
     data: {
       status: result.status === "SUCCEEDED" ? FlowRunStatus.SUCCEEDED : FlowRunStatus.FAILED,
@@ -309,4 +310,17 @@ export async function runFlowNow(tenantId: string, flowId: string, trigger: unkn
       finishedAt: new Date(),
     },
   });
+
+  // Fail loudly: a failed flow (often a broken integration — Slack 404, GitHub
+  // 401) must notify the owner, not just leave a FlowRun row nobody checks.
+  if (result.status !== "SUCCEEDED") {
+    const failedStep = result.steps.find((s) => s.status === "FAILED");
+    await notifyWorkspaceOwner(
+      flow.workspaceId,
+      `Flow "${flow.name}" failed`,
+      `${failedStep ? `Step "${failedStep.id}" (${failedStep.piece}): ` : ""}${result.error ?? "Unknown error"}`
+    ).catch(() => undefined);
+  }
+
+  return flowRun;
 }
