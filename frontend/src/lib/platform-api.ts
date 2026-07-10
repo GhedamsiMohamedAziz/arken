@@ -1286,3 +1286,30 @@ export const marketplaceApi = {
     return request('/api/marketplace/flows', { method: 'POST', body: JSON.stringify(input) })
   },
 }
+
+/* ---------- GATHER: semantic enrich & classify (D1) ---------- */
+
+export type GatherClass =
+  | 'incident'
+  | 'deployment'
+  | 'security'
+  | 'customer'
+  | 'commerce'
+  | 'data'
+  | 'automation'
+  | 'routine'
+
+export interface GatherClassification {
+  id: string
+  category: GatherClass
+  priority: number
+  confidence: number
+}
+
+export const gatherApi = {
+  classify(
+    events: Array<{ id: string; text: string; source?: string; kind?: string }>,
+  ): Promise<{ classifications: GatherClassification[] }> {
+    return request('/api/gather/classify', { method: 'POST', body: JSON.stringify({ events }) })
+  },
+}

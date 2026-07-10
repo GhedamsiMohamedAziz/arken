@@ -36,10 +36,12 @@ import {
   platformApi,
   phase2Api,
   automationsApi,
+  gatherApi,
   streamRunEvents,
   type Run,
   type RunStatus,
   type Agent,
+  type GatherClass,
   type MCPServer,
   type TriggerHook,
   type TriggerSchedule,
@@ -62,6 +64,13 @@ import {
 } from '@/lib/gather-events'
 import { useWorkspaceSelection } from '@/lib/use-workspace-selection'
 import { cn } from '@/lib/utils'
+
+/** Colour a semantic-class chip by its peak priority (D1). */
+function routeTone(p: number): string {
+  if (p >= 75) return 'border-red-500/30 text-red-600 dark:text-red-400 bg-red-500/10'
+  if (p >= 45) return 'border-primary/30 text-primary bg-primary/10'
+  return 'border-border text-muted-foreground bg-muted/40'
+}
 
 /* Domain model + pure mapping/formatting logic live in @/lib/gather-events
  * (extracted so the RunEvent/TriggerRun → GEvent layer is unit-tested). */
@@ -179,6 +188,8 @@ function GatherPageInner() {
   const [workspaceId, setWorkspaceId] = useWorkspaceSelection(workspaces)
 
   const [events, setEvents] = useState<GEvent[]>([])
+  // GATHER semantic routing (D1): id → {category, priority} for the buffer.
+  const [routeMap, setRouteMap] = useState<Record<string, { category: GatherClass; priority: number }>>({})
   const [runs, setRuns] = useState<Run[]>([])
   const [agents, setAgents] = useState<Agent[]>([])
   const [servers, setServers] = useState<MCPServer[]>([])
@@ -410,6 +421,31 @@ function GatherPageInner() {
     return () => clearInterval(t)
   }, [])
 
+  /* GATHER semantic routing (D1): batch-classify the visible buffer (debounced)
+   * so the Office can group events by meaning, not just activity. */
+  useEffect(() => {
+    if (events.length === 0) return
+    let cancelled = false
+    const timer = setTimeout(() => {
+      const batch = events
+        .slice(0, 100)
+        .map((e) => ({ id: e.id, text: `${e.type} ${e.preview ?? ''}`, source: e.sourceName }))
+      gatherApi
+        .classify(batch)
+        .then(({ classifications }) => {
+          if (cancelled) return
+          const m: Record<string, { category: GatherClass; priority: number }> = {}
+          for (const c of classifications) m[c.id] = { category: c.category, priority: c.priority }
+          setRouteMap(m)
+        })
+        .catch(() => {})
+    }, 600)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [events])
+
   /* ---- Derived: real sources (Zone A) ---- */
   const sources: GSource[] = useMemo(() => {
     const inWindow = (iso: string) => now - new Date(iso).getTime() <= RATE_WINDOW_MS
@@ -495,6 +531,19 @@ function GatherPageInner() {
       anomalies: lastMin.filter((e) => e.anomaly).length,
     }
   }, [events, sources, runs, now])
+
+  /* Semantic routing summary: peak-priority-first classes across the buffer (D1). */
+  const routeSummary = useMemo(() => {
+    const by: Partial<Record<GatherClass, { count: number; maxP: number }>> = {}
+    for (const id in routeMap) {
+      const { category, priority } = routeMap[id]
+      const cur = by[category] ?? { count: 0, maxP: 0 }
+      by[category] = { count: cur.count + 1, maxP: Math.max(cur.maxP, priority) }
+    }
+    return (Object.entries(by) as [GatherClass, { count: number; maxP: number }][]).sort(
+      (a, b) => b[1].maxP - a[1].maxP || b[1].count - a[1].count,
+    )
+  }, [routeMap])
 
   /* ---- Derived: filtered + sorted display slice ---- */
   const rows = useMemo(() => {
@@ -672,6 +721,30 @@ function GatherPageInner() {
             <Metric label="Buffered events" value={String(events.length)} icon={CubeIcon} />
             <Metric label="Anomalies" value={String(metrics.anomalies)} icon={WarningIcon} tone={metrics.anomalies > 0 ? 'bad' : 'neutral'} />
           </div>
+
+          {/* Semantic routing (D1): where the intake is flowing, by meaning */}
+          {routeSummary.length > 0 && (
+            <div data-reveal className="space-y-1.5">
+              <p className="text-muted-foreground text-xs font-medium">
+                Semantic routing — where the intake is flowing
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {routeSummary.map(([cat, s]) => (
+                  <div
+                    key={cat}
+                    className={cn(
+                      'flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs',
+                      routeTone(s.maxP),
+                    )}
+                    title={`peak priority ${s.maxP}`}
+                  >
+                    <span className="font-medium capitalize">{cat}</span>
+                    <span className="tabular-nums opacity-70">{s.count}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Live intake stream */}
           <section className="bg-card/60 ring-foreground/10 flex min-h-[28rem] flex-col rounded-2xl ring-1 backdrop-blur-sm" data-reveal>

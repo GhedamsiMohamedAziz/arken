@@ -32,6 +32,7 @@ import { marketplaceRouter } from "./marketplace/routes";
 import { orgRouter } from "./routes/org";
 import { searchRouter } from "./routes/search";
 import { publicRouter } from "./routes/public";
+import { gatherRouter } from "./gather/routes";
 import { billingRouter, stripeWebhookHandler } from "./billing/routes";
 import { prisma } from "./prisma";
 import { pingDocker } from "./lib/docker";
@@ -125,6 +126,7 @@ export function createApp(): Express {
   app.use("/api/marketplace", marketplaceRouter);
   app.use("/api/org", orgRouter);
   app.use("/api/search", searchRouter);
+  app.use("/api/gather", gatherRouter);
   // Auth-free: token-gated public run replay (share links). No requireAuth.
   app.use("/api/public", publicRouter);
 
