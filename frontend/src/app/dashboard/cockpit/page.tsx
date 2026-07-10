@@ -1,6 +1,7 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import Link from 'next/link'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowsClockwiseIcon,
   BroadcastIcon,
@@ -8,30 +9,19 @@ import {
   CircleNotchIcon,
   ClockIcon,
   CoinsIcon,
-  CpuIcon,
-  CubeIcon,
-  DatabaseIcon,
   FlowArrowIcon,
   GaugeIcon,
   LightningIcon,
   ListChecksIcon,
   PlugsConnectedIcon,
-  PulseIcon,
+  PlusIcon,
   RobotIcon,
   StackIcon,
-  UsersIcon,
   WarningCircleIcon,
   XCircleIcon,
 } from '@phosphor-icons/react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
   platformApi,
@@ -44,6 +34,7 @@ import {
   type CostSummary,
   type Workspace,
 } from '@/lib/platform-api'
+import { useWorkspaceSelection } from '@/lib/use-workspace-selection'
 import { cn } from '@/lib/utils'
 
 /* ------------------------------------------------------------------ */
@@ -93,6 +84,15 @@ const ROLE_LABEL: Record<string, string> = {
   REVIEWER: 'Reviewer',
   MARKETING: 'Marketing',
   CUSTOM: 'Custom',
+}
+
+const MCP_TYPE_LABEL: Record<string, string> = {
+  FILESYSTEM: 'Filesystem',
+  GITHUB: 'GitHub',
+  SLACK: 'Slack',
+  GOOGLE: 'Google',
+  HTTP: 'HTTP',
+  BROWSER: 'Browser',
 }
 
 /* ------------------------------------------------------------------ */
@@ -300,9 +300,10 @@ function RunStatusBreakdown({ runs }: { runs: Run[] }) {
 /* Page                                                                */
 /* ------------------------------------------------------------------ */
 
-export default function CockpitPage() {
+function CockpitPageInner() {
   const [workspaces, setWorkspaces] = useState<Workspace[] | null>(null)
-  const [workspaceId, setWorkspaceId] = useState('')
+  // Selection is driven globally by the top-bar WorkspaceSwitcher (shared hook).
+  const [workspaceId] = useWorkspaceSelection(workspaces)
 
   const [agents, setAgents] = useState<Agent[]>([])
   const [runs, setRuns] = useState<Run[]>([])
@@ -314,19 +315,19 @@ export default function CockpitPage() {
   const [ready, setReady] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [updatedAt, setUpdatedAt] = useState<number>(() => 0)
-  const [tick, setTick] = useState(0)
+  // A ticking "now" so "updated Xs ago" re-renders each second — kept in state
+  // (seeded once, updated in the interval) rather than reading Date.now() during render.
+  const [now, setNow] = useState<number>(() => Date.now())
   const firstLoad = useRef(true)
 
-  /* Pick workspaces once. */
+  /* Load workspaces once — selection is resolved by useWorkspaceSelection. */
   useEffect(() => {
     platformApi
       .listWorkspaces()
       .then(({ workspaces }) => {
         const usable = workspaces.filter((w) => w.status !== 'DELETED')
         setWorkspaces(usable)
-        const preferred = usable.find((w) => w.status === 'RUNNING') ?? usable[0]
-        if (preferred) setWorkspaceId(preferred.id)
-        else setReady(true)
+        if (usable.length === 0) setReady(true)
       })
       .catch((e) => setError(e instanceof Error ? e.message : 'Failed to load workspaces'))
   }, [])
@@ -369,21 +370,38 @@ export default function CockpitPage() {
     }
   }, [workspaceId])
 
-  /* Poll every 5s while the tab is visible. */
+  /* Reset to the loading state the moment the workspace changes (during render,
+   * not in an effect). */
+  const [loadedWs, setLoadedWs] = useState(workspaceId)
+  if (loadedWs !== workspaceId) {
+    setLoadedWs(workspaceId)
+    setReady(false)
+  }
+
+  /* Initial load + poll every 5s while the tab is visible. The initial fetch is
+   * inlined in an async IIFE so its setState lands after await; the interval
+   * reuses `load` (a call inside a timer callback isn't a synchronous effect
+   * setState). */
   useEffect(() => {
     if (!workspaceId) return
+    let active = true
     firstLoad.current = true
-    setReady(false)
-    void load()
+    ;(async () => {
+      if (active) await load()
+    })()
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') void load()
     }, 5000)
-    return () => clearInterval(timer)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
   }, [workspaceId, load])
 
-  /* Re-render "updated Xs ago" every second. */
+  /* Re-render "updated Xs ago" every second (Date.now() read in the callback,
+   * never during render). */
   useEffect(() => {
-    const t = setInterval(() => setTick((n) => n + 1), 1000)
+    const t = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(t)
   }, [])
 
@@ -401,7 +419,7 @@ export default function CockpitPage() {
     const runningExec = executions.filter((e) => e.status === 'RUNNING').length
     const completed = by('SUCCEEDED')
     const failed = by('FAILED') + by('TIMEOUT')
-    const total = completed + failed
+    const terminal = completed + failed + by('CANCELLED')
     return {
       activeAgents: agents.length,
       running: by('RUNNING') + runningExec,
@@ -411,24 +429,32 @@ export default function CockpitPage() {
       tokens,
       costUsd,
       avgLatency,
-      successRate: total ? Math.round((completed / total) * 100) : null,
+      successRate: terminal ? Math.round((completed / terminal) * 100) : null,
     }
   }, [runs, executions, agents])
 
-  const secondsAgo = updatedAt ? Math.floor((Date.now() - updatedAt) / 1000) : null
-  void tick // keep the 1s re-render in the dep-less memo above honest
+  const secondsAgo = updatedAt ? Math.floor((now - updatedAt) / 1000) : null
+
+  /* Header status pill — driven by real fetch state, not hardcoded. */
+  const stale = secondsAgo !== null && secondsAgo > 30
+  const liveStatus = error
+    ? { active: false, label: 'OFFLINE', className: 'bg-red-500/10 text-red-600 dark:text-red-400' }
+    : stale
+      ? { active: false, label: 'DEGRADED', className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400' }
+      : { active: true, label: 'LIVE', className: 'bg-blue-500/10 text-blue-600 dark:text-blue-400' }
 
   /* ---- Loading ---- */
   if (!ready) {
     return (
       <div className="space-y-4 p-1">
         <Skeleton className="h-10 w-64" />
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 2xl:grid-cols-8">
-          {Array.from({ length: 8 }).map((_, i) => (
-            <Skeleton key={i} className="h-24 rounded-2xl" />
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <Skeleton key={i} className="h-28 rounded-2xl" />
           ))}
         </div>
-        <div className="grid gap-4 lg:grid-cols-3">
+        <Skeleton className="h-5 w-full max-w-md" />
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
           <Skeleton className="h-80 rounded-2xl lg:col-span-2" />
           <Skeleton className="h-80 rounded-2xl" />
         </div>
@@ -459,9 +485,14 @@ export default function CockpitPage() {
           <div>
             <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-tight">
               Cockpit
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-500/10 px-2 py-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
-                <LiveDot active />
-                LIVE
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium',
+                  liveStatus.className,
+                )}
+              >
+                <LiveDot active={liveStatus.active} />
+                {liveStatus.label}
               </span>
             </h1>
             <p className="text-muted-foreground text-sm">
@@ -474,19 +505,6 @@ export default function CockpitPage() {
             <BroadcastIcon className="size-3.5" />
             {secondsAgo === null ? 'syncing…' : `updated ${secondsAgo}s ago`}
           </span>
-          <Select value={workspaceId} onValueChange={setWorkspaceId}>
-            <SelectTrigger className="w-52">
-              <CubeIcon className="size-4" />
-              <SelectValue placeholder="Workspace" />
-            </SelectTrigger>
-            <SelectContent>
-              {(workspaces ?? []).map((w) => (
-                <SelectItem key={w.id} value={w.id}>
-                  {w.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
           <Button variant="outline" size="icon" aria-label="Refresh" onClick={() => void load()}>
             <ArrowsClockwiseIcon />
           </Button>
@@ -515,49 +533,96 @@ export default function CockpitPage() {
           <p className="text-muted-foreground max-w-sm text-sm">
             Create a workspace and run an agent — the cockpit lights up with live telemetry.
           </p>
+          <Button className="mt-4" asChild>
+            <Link href="/dashboard/workspaces">
+              <PlusIcon />
+              Create a workspace
+            </Link>
+          </Button>
         </div>
       ) : (
         <>
-          {/* Mission Overview */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 2xl:grid-cols-8" data-reveal>
-            <StatTile icon={RobotIcon} label="Agents" value={fmtNum(stats.activeAgents)} tone="neutral" />
-            <StatTile
+          {/* Mission Overview — hero KPIs */}
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" data-reveal>
+            <HeroTile
               icon={CircleNotchIcon}
               label="Running"
               value={fmtNum(stats.running)}
-              tone={stats.running > 0 ? 'active' : 'neutral'}
+              valueClassName={stats.running > 0 ? 'text-blue-600 dark:text-blue-400' : undefined}
               spin={stats.running > 0}
+              live={stats.running > 0}
             />
-            <StatTile icon={StackIcon} label="Queued" value={fmtNum(stats.queued)} tone="neutral" />
-            <StatTile icon={CheckCircleIcon} label="Succeeded" value={fmtNum(stats.completed)} tone="good" />
-            <StatTile icon={XCircleIcon} label="Failed" value={fmtNum(stats.failed)} tone={stats.failed > 0 ? 'bad' : 'neutral'} />
-            <StatTile icon={LightningIcon} label="Tokens" value={fmtNum(stats.tokens)} tone="neutral" />
-            <StatTile icon={CoinsIcon} label="Est. cost" value={fmtCost(stats.costUsd)} tone="neutral" />
-            <StatTile
-              icon={ClockIcon}
-              label="Avg latency"
-              value={stats.avgLatency === null ? '—' : fmtDuration(stats.avgLatency)}
-              tone="neutral"
+            <HeroTile
+              icon={XCircleIcon}
+              label="Failed"
+              value={fmtNum(stats.failed)}
+              valueClassName={stats.failed > 0 ? 'text-red-500' : undefined}
+            />
+            <HeroTile icon={CoinsIcon} label="Est. cost" value={fmtCost(stats.costUsd)} />
+            <HeroTile
+              icon={CheckCircleIcon}
+              label="Success rate"
+              value={stats.successRate === null ? '—' : `${stats.successRate}%`}
             />
           </div>
 
-          {/* Workflow monitor */}
-          <Panel
-            title="Workflow monitor"
-            icon={FlowArrowIcon}
-            right={
-              activeExec ? (
-                <span className="text-muted-foreground truncate text-xs">
-                  {activeExec.workflowName ?? 'workflow'} · {timeAgo(activeExec.createdAt)} ago
-                </span>
-              ) : null
-            }
+          {/* Secondary telemetry strip */}
+          <div
+            className="text-muted-foreground flex flex-wrap items-center gap-x-6 gap-y-1.5 px-1 text-sm"
+            data-reveal
           >
-            <WorkflowGraph exec={activeExec} />
-          </Panel>
+            <InlineStat icon={RobotIcon} label="Agents" value={fmtNum(stats.activeAgents)} />
+            <InlineStat icon={StackIcon} label="Queued" value={fmtNum(stats.queued)} />
+            <InlineStat icon={LightningIcon} label="Tokens" value={fmtNum(stats.tokens)} />
+            <InlineStat
+              icon={ClockIcon}
+              label="Avg latency"
+              value={stats.avgLatency === null ? '—' : fmtDuration(stats.avgLatency)}
+            />
+          </div>
 
-          {/* Row: Runs by status + Cost + Throughput + MCP */}
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          {/* Workflow monitor — falls back to live run activity when no executions exist yet */}
+          {executions.length === 0 ? (
+            <Panel
+              title="Live run activity"
+              icon={LightningIcon}
+              right={
+                <Link
+                  href="/dashboard/workflows"
+                  className="text-muted-foreground hover:text-foreground text-xs transition-colors"
+                >
+                  Workflows →
+                </Link>
+              }
+            >
+              <TokenBars runs={runs} />
+              <p className="text-muted-foreground mt-3 text-xs">
+                No workflow executions yet — runs appear live here.
+              </p>
+            </Panel>
+          ) : (
+            <Panel
+              title="Workflow monitor"
+              icon={FlowArrowIcon}
+              right={
+                activeExec ? (
+                  <span className="text-muted-foreground truncate text-xs">
+                    {activeExec.workflowName ?? 'workflow'} · {timeAgo(activeExec.createdAt)} ago
+                  </span>
+                ) : null
+              }
+            >
+              <WorkflowGraph exec={activeExec} />
+            </Panel>
+          )}
+
+          {/* Row: Runs by status + Cost + Throughput (unless promoted to the hero slot) + MCP */}
+          <div
+            className={cn(
+              'grid grid-cols-1 gap-4 sm:grid-cols-2',
+              executions.length === 0 ? 'xl:grid-cols-3' : 'xl:grid-cols-4',
+            )}
+          >
             <Panel title="Runs by status" icon={ListChecksIcon}>
               <RunStatusBreakdown runs={runs} />
             </Panel>
@@ -566,53 +631,56 @@ export default function CockpitPage() {
               <CostBars cost={cost} />
             </Panel>
 
-            <Panel
-              title="Tokens / run"
-              icon={LightningIcon}
-              right={<span className="text-muted-foreground text-xs">last {Math.min(runs.length, 30)}</span>}
-            >
-              <TokenBars runs={runs} />
-              <div className="text-muted-foreground mt-auto flex justify-between pt-3 text-[11px]">
-                <span>{fmtNum(stats.tokens)} tokens total</span>
-                <span>{stats.successRate === null ? '—' : `${stats.successRate}% success`}</span>
-              </div>
-            </Panel>
+            {executions.length > 0 && (
+              <Panel
+                title="Tokens / run"
+                icon={LightningIcon}
+                right={<span className="text-muted-foreground text-xs">last {Math.min(runs.length, 30)}</span>}
+              >
+                <TokenBars runs={runs} />
+                <div className="text-muted-foreground mt-auto flex justify-between pt-3 text-[11px]">
+                  <span>{fmtNum(stats.tokens)} tokens total</span>
+                  <span>{stats.successRate === null ? '—' : `${stats.successRate}% success`}</span>
+                </div>
+              </Panel>
+            )}
 
             <Panel
-              title="MCP connections"
+              title="Tool connections"
               icon={PlugsConnectedIcon}
               right={
                 <span className="text-muted-foreground text-xs">
-                  {servers.filter((s) => s.connection.status === 'CONNECTED').length}/{servers.length}
+                  {/* Display-level "connected" mirrors the Integrations page: OAuth
+                      servers need a live connection; local servers count once enabled. */}
+                  {servers.filter(
+                    (s) =>
+                      s.connection.status === 'CONNECTED' ||
+                      (s.enabled && s.connection.status === 'LOCAL'),
+                  ).length}
+                  /{servers.length}
                 </span>
               }
             >
               <div className="flex h-full flex-col gap-2">
                 {servers.length === 0 ? (
-                  <p className="text-muted-foreground m-auto text-center text-xs">No MCP servers</p>
+                  <p className="text-muted-foreground m-auto text-center text-xs">No tool servers connected</p>
                 ) : (
                   servers.map((s) => <McpMini key={s.id} server={s} />)
                 )}
               </div>
             </Panel>
           </div>
-
-          {/* Honest "not yet wired" telemetry */}
-          <Panel title="Telemetry to connect" icon={DatabaseIcon}>
-            <p className="text-muted-foreground mb-3 text-xs">
-              These panels are intentionally empty — the backend does not emit this data yet. No
-              fabricated values are shown.
-            </p>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              <ToConnect icon={CpuIcon} title="Host resources" note="GPU / CPU / RAM / disk / network — needs a metrics exporter on the host." />
-              <ToConnect icon={PulseIcon} title="API monitor" note="requests/sec, throughput, error rate — needs API-gateway request metering." />
-              <ToConnect icon={DatabaseIcon} title="Knowledge center" note="documents, embeddings, retrieval latency — needs a vector store." />
-              <ToConnect icon={UsersIcon} title="Client activity" note="clients, conversations, credits — needs a client/billing model." />
-            </div>
-          </Panel>
         </>
       )}
     </div>
+  )
+}
+
+export default function CockpitPage() {
+  return (
+    <Suspense>
+      <CockpitPageInner />
+    </Suspense>
   )
 }
 
@@ -620,35 +688,59 @@ export default function CockpitPage() {
 /* Sub-components                                                       */
 /* ------------------------------------------------------------------ */
 
-function StatTile({
+/* Hero KPI tile — the four headline figures, deliberately heavier than the strip below. */
+function HeroTile({
   icon: Icon,
   label,
   value,
-  tone,
+  valueClassName,
   spin,
+  live,
 }: {
   icon: React.ComponentType<{ className?: string; weight?: 'fill' | 'bold' }>
   label: string
   value: string
-  tone: 'neutral' | 'active' | 'good' | 'bad'
+  valueClassName?: string
   spin?: boolean
+  live?: boolean
 }) {
-  const toneCls =
-    tone === 'good'
-      ? 'text-emerald-600 dark:text-emerald-400'
-      : tone === 'bad'
-        ? 'text-red-600 dark:text-red-400'
-        : tone === 'active'
-          ? 'text-blue-600 dark:text-blue-400'
-          : 'text-foreground'
   return (
-    <div className="bg-card/60 ring-foreground/10 overflow-hidden rounded-2xl p-3.5 ring-1 backdrop-blur-sm transition-shadow hover:shadow-md">
-      <div className="text-muted-foreground flex min-w-0 items-center gap-1.5 text-[11px] font-medium tracking-wide uppercase">
-        <Icon className={cn('size-3.5 shrink-0', spin && 'animate-spin')} weight="bold" />
-        <span className="truncate">{label}</span>
+    <div className="bg-card/60 ring-foreground/10 overflow-hidden rounded-2xl p-4 ring-1 backdrop-blur-sm transition-shadow hover:shadow-md">
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-muted-foreground flex min-w-0 items-center gap-1.5 text-[11px] font-medium tracking-wide uppercase">
+          <Icon className={cn('size-3.5 shrink-0', spin && 'animate-spin')} weight="bold" />
+          <span className="truncate">{label}</span>
+        </div>
+        {live !== undefined && <LiveDot active={live} className="shrink-0" />}
       </div>
-      <div className={cn('mt-2 truncate font-mono text-2xl font-semibold tabular-nums', toneCls)}>{value}</div>
+      <div
+        className={cn(
+          'mt-3 truncate font-mono text-3xl font-semibold tabular-nums',
+          valueClassName ?? 'text-foreground',
+        )}
+      >
+        {value}
+      </div>
     </div>
+  )
+}
+
+/* Secondary inline stat — muted label: value pair for the compact strip. */
+function InlineStat({
+  icon: Icon,
+  label,
+  value,
+}: {
+  icon: React.ComponentType<{ className?: string; weight?: 'fill' | 'bold' }>
+  label: string
+  value: string
+}) {
+  return (
+    <span className="flex items-center gap-1.5">
+      <Icon className="size-3.5 shrink-0" weight="bold" />
+      <span>{label}:</span>
+      <span className="text-foreground font-mono font-medium tabular-nums">{value}</span>
+    </span>
   )
 }
 
@@ -798,39 +890,25 @@ function McpMini({ server }: { server: MCPServer }) {
       <span className={cn('size-2 shrink-0 rounded-full', style.dot, s === 'PENDING_AUTH' && 'animate-pulse')} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
-          <span className="truncate font-mono text-sm font-medium">{server.name}</span>
+          <span
+            className={cn(
+              'truncate text-sm font-medium',
+              server.name !== 'activepieces' && 'font-mono',
+            )}
+          >
+            {server.name === 'activepieces' ? 'Automation engine' : server.name}
+          </span>
           {!server.enabled && (
             <Badge className="bg-muted text-muted-foreground border-0 px-1.5 py-0 text-[10px]">off</Badge>
           )}
         </div>
         <div className="text-muted-foreground truncate text-[11px]">
-          {server.allowedTools.length} tools · {server.type.toLowerCase()}
+          {server.allowedTools.length} tools · {MCP_TYPE_LABEL[server.type] ?? server.type}
         </div>
       </div>
       <span className={cn('shrink-0 text-[11px] font-medium', style.text)}>
         {s.replaceAll('_', ' ').toLowerCase()}
       </span>
-    </div>
-  )
-}
-
-function ToConnect({
-  icon: Icon,
-  title,
-  note,
-}: {
-  icon: React.ComponentType<{ className?: string }>
-  title: string
-  note: string
-}) {
-  return (
-    <div className="border-foreground/15 flex flex-col gap-1.5 rounded-xl border border-dashed p-3">
-      <div className="text-muted-foreground flex items-center justify-between gap-2">
-        <Icon className="size-4 shrink-0" />
-        <Badge className="bg-muted text-muted-foreground shrink-0 border-0 text-[10px]">à connecter</Badge>
-      </div>
-      <div className="truncate text-sm font-medium">{title}</div>
-      <p className="text-muted-foreground text-[11px] leading-snug">{note}</p>
     </div>
   )
 }

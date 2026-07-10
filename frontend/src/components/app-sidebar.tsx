@@ -21,6 +21,7 @@ import {
   QuestionIcon,
   RobotIcon,
   SignOutIcon,
+  StorefrontIcon,
   UserIcon,
   UsersIcon,
 } from '@phosphor-icons/react'
@@ -50,19 +51,43 @@ import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { useAuth } from '@/lib/auth'
 import { approvalsApi } from '@/lib/platform-api'
 
-const MAIN_NAV = [
-  { label: 'Overview', href: '/dashboard', icon: HouseIcon },
-  { label: 'Cockpit', href: '/dashboard/cockpit', icon: GaugeIcon },
-  { label: 'Gather', href: '/dashboard/gather', icon: BroadcastIcon },
-  { label: 'Workspaces', href: '/dashboard/workspaces', icon: CubeIcon },
-  { label: 'Agents', href: '/dashboard/agents', icon: RobotIcon },
-  { label: 'Runs', href: '/dashboard/runs', icon: ListChecksIcon },
-  { label: 'Workflows', href: '/dashboard/workflows', icon: FlowArrowIcon },
-  { label: 'Approvals', href: '/dashboard/approvals', icon: SealCheckIcon },
-  { label: 'Automations', href: '/dashboard/automations', icon: WebhooksLogoIcon },
-  { label: 'MCP', href: '/dashboard/mcp', icon: PlugsConnectedIcon },
-  { label: 'Billing & Usage', href: '/dashboard/costs', icon: CoinsIcon },
-  { label: 'Team', href: '/dashboard/team', icon: UsersIcon },
+const NAV_SECTIONS = [
+  {
+    label: 'Monitor',
+    items: [
+      { label: 'Overview', href: '/dashboard', icon: HouseIcon },
+      { label: 'Cockpit', href: '/dashboard/cockpit', icon: GaugeIcon },
+      { label: 'Gather', href: '/dashboard/gather', icon: BroadcastIcon },
+    ],
+  },
+  {
+    label: 'Build',
+    items: [
+      { label: 'Workspaces', href: '/dashboard/workspaces', icon: CubeIcon },
+      { label: 'Agents', href: '/dashboard/agents', icon: RobotIcon },
+      { label: 'Workflows', href: '/dashboard/workflows', icon: FlowArrowIcon },
+      { label: 'Automations', href: '/dashboard/automations', icon: WebhooksLogoIcon },
+      { label: 'Marketplace', href: '/dashboard/marketplace', icon: StorefrontIcon },
+    ],
+  },
+  {
+    label: 'Operate',
+    items: [
+      { label: 'Runs', href: '/dashboard/runs', icon: ListChecksIcon },
+      { label: 'Approvals', href: '/dashboard/approvals', icon: SealCheckIcon },
+    ],
+  },
+  {
+    label: 'Connect',
+    items: [{ label: 'Integrations', href: '/dashboard/integrations', icon: PlugsConnectedIcon }],
+  },
+  {
+    label: 'Account',
+    items: [
+      { label: 'Billing & Usage', href: '/dashboard/costs', icon: CoinsIcon },
+      { label: 'Team', href: '/dashboard/team', icon: UsersIcon },
+    ],
+  },
 ]
 
 const GENERAL_NAV = [
@@ -128,36 +153,38 @@ export function AppSidebar() {
       </SidebarHeader>
 
       <SidebarContent>
-        <SidebarGroup>
-          <SidebarGroupLabel>Platform</SidebarGroupLabel>
-          <SidebarGroupContent>
-            <SidebarMenu>
-              {MAIN_NAV.map((item) => (
-                <SidebarMenuItem key={item.href}>
-                  <SidebarMenuButton
-                    asChild
-                    isActive={
-                      item.href === '/dashboard'
-                        ? pathname === item.href
-                        : pathname.startsWith(item.href)
-                    }
-                    tooltip={item.label}
-                  >
-                    <Link href={item.href}>
-                      <item.icon />
-                      <span>{item.label}</span>
-                    </Link>
-                  </SidebarMenuButton>
-                  {item.href === '/dashboard/approvals' && pendingApprovals > 0 && (
-                    <SidebarMenuBadge className="bg-primary/10 text-primary rounded-full">
-                      {pendingApprovals}
-                    </SidebarMenuBadge>
-                  )}
-                </SidebarMenuItem>
-              ))}
-            </SidebarMenu>
-          </SidebarGroupContent>
-        </SidebarGroup>
+        {NAV_SECTIONS.map((section) => (
+          <SidebarGroup key={section.label}>
+            <SidebarGroupLabel>{section.label}</SidebarGroupLabel>
+            <SidebarGroupContent>
+              <SidebarMenu>
+                {section.items.map((item) => (
+                  <SidebarMenuItem key={item.href}>
+                    <SidebarMenuButton
+                      asChild
+                      isActive={
+                        item.href === '/dashboard'
+                          ? pathname === item.href
+                          : pathname.startsWith(item.href)
+                      }
+                      tooltip={item.label}
+                    >
+                      <Link href={item.href}>
+                        <item.icon />
+                        <span>{item.label}</span>
+                      </Link>
+                    </SidebarMenuButton>
+                    {item.href === '/dashboard/approvals' && pendingApprovals > 0 && (
+                      <SidebarMenuBadge className="bg-primary/10 text-primary rounded-full">
+                        {pendingApprovals}
+                      </SidebarMenuBadge>
+                    )}
+                  </SidebarMenuItem>
+                ))}
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+        ))}
 
         {user?.isPlatformAdmin && (
           <SidebarGroup>
@@ -257,15 +284,9 @@ export function AppSidebar() {
                 </DropdownMenuLabel>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem asChild>
-                  <Link href="/dashboard/profile">
+                  <Link href="/dashboard/settings?tab=profile">
                     <UserIcon />
-                    Profile
-                  </Link>
-                </DropdownMenuItem>
-                <DropdownMenuItem asChild>
-                  <Link href="/dashboard/settings">
-                    <GearIcon />
-                    Settings
+                    Account
                   </Link>
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />

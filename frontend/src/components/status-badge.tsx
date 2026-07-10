@@ -1,6 +1,12 @@
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
-import type { ExecutionStatus, RunStatus, WorkspaceStatus } from '@/lib/platform-api'
+import type {
+  ApprovalStatus,
+  ExecutionStatus,
+  RunStatus,
+  TriggerRunStatus,
+  WorkspaceStatus,
+} from '@/lib/platform-api'
 
 const STYLES: Record<string, string> = {
   // Workspace
@@ -14,9 +20,15 @@ const STYLES: Record<string, string> = {
   PENDING: 'bg-amber-500/10 text-amber-700 dark:text-amber-400',
   WAITING_APPROVAL: 'bg-blue-500/10 text-blue-700 dark:text-blue-400',
   SUCCEEDED: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+  // Trigger runs (same emerald treatment as SUCCEEDED)
+  SUCCESS: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
   FAILED: 'bg-red-500/10 text-red-700 dark:text-red-400',
   TIMEOUT: 'bg-orange-500/10 text-orange-700 dark:text-orange-400',
   CANCELLED: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400',
+  // Approvals
+  APPROVED: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+  REJECTED: 'bg-red-500/10 text-red-700 dark:text-red-400',
+  EXPIRED: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400',
 }
 
 const PULSE = new Set(['CREATING', 'QUEUED', 'RUNNING', 'PENDING', 'WAITING_APPROVAL'])
@@ -24,12 +36,14 @@ const PULSE = new Set(['CREATING', 'QUEUED', 'RUNNING', 'PENDING', 'WAITING_APPR
 export function StatusBadge({
   status,
 }: {
-  status: WorkspaceStatus | RunStatus | ExecutionStatus
+  status: WorkspaceStatus | RunStatus | ExecutionStatus | ApprovalStatus | TriggerRunStatus
 }) {
   const label =
     status === 'WAITING_APPROVAL'
-      ? 'Waiting approval'
-      : status.charAt(0) + status.slice(1).toLowerCase()
+      ? 'Awaiting approval'
+      : status === 'TIMEOUT'
+        ? 'Timed out'
+        : status.charAt(0) + status.slice(1).toLowerCase()
   return (
     <Badge className={cn('border-0 font-medium', STYLES[status])}>
       <span
@@ -60,6 +74,7 @@ export function formatDuration(startedAt: string | null, finishedAt: string | nu
   const end = finishedAt ? new Date(finishedAt).getTime() : Date.now()
   const seconds = Math.max(0, Math.round((end - new Date(startedAt).getTime()) / 1000))
   if (seconds < 60) return `${seconds}s`
+  if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
 }
 

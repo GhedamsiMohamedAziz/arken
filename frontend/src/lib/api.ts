@@ -15,6 +15,12 @@ export interface User {
   preferences: Preferences
   createdAt: string
   isPlatformAdmin?: boolean
+  /** Tenant role — OWNER may rename the org; OWNER/ADMIN gate other mutations. */
+  role?: 'OWNER' | 'ADMIN' | 'MEMBER'
+  // null until the address is confirmed; ISO string once verified.
+  emailVerifiedAt?: string | null
+  // A requested email change awaiting confirmation on the new address.
+  pendingEmail?: string | null
 }
 
 export interface AuthResponse {
@@ -50,6 +56,10 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   try {
     res = await fetch(path, {
       ...options,
+      // Send the httpOnly `session` cookie on every API call. The Bearer header
+      // is kept for the transition: legacy sessions still carry a localStorage
+      // token, and the backend upgrades them to a cookie on first use.
+      credentials: 'include',
       headers: {
         ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -69,7 +79,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     let message =
       (typeof raw === 'string' ? raw : raw?.message) ??
       (res.status >= 500
-        ? 'The API server is not responding. Make sure the backend is running.'
+        ? 'Something went wrong on our end. Please try again in a moment.'
         : 'Something went wrong. Please try again.')
     // Surface field-level validation reasons (422) so the user knows WHAT to fix.
     const fields = raw?.fields as Array<{ path?: string; message: string }> | undefined
@@ -103,6 +113,11 @@ export const api = {
     })
   },
 
+  // Clears the httpOnly session cookie server-side. Idempotent.
+  logout(): Promise<{ message: string }> {
+    return request('/api/auth/logout', { method: 'POST' })
+  },
+
   forgotPassword(email: string): Promise<{ message: string }> {
     return request('/api/auth/forgot-password', {
       method: 'POST',
@@ -115,6 +130,24 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ token, password }),
     })
+  },
+
+  verifyEmail(token: string): Promise<{ user: User }> {
+    return request('/api/auth/verify-email', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    })
+  },
+
+  verifyEmailChange(token: string): Promise<{ user: User }> {
+    return request('/api/auth/verify-email-change', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    })
+  },
+
+  resendVerification(): Promise<{ message: string }> {
+    return request('/api/auth/resend-verification', { method: 'POST' })
   },
 
   me(): Promise<{ user: User }> {

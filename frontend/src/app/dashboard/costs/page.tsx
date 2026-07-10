@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   CoinsIcon,
   CpuIcon,
@@ -17,6 +17,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Progress } from '@/components/ui/progress'
 import {
   Select,
   SelectContent,
@@ -33,6 +34,8 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import Link from 'next/link'
+import { EmptyCta } from '@/components/empty-cta'
 import { Reveal } from '@/components/reveal'
 import { formatCost, formatTokens } from '@/components/status-badge'
 import { platformApi, type CostSummary } from '@/lib/platform-api'
@@ -40,6 +43,9 @@ import { billingApi, isUnlimited, type BillingState, type PlanTier } from '@/lib
 import { cn } from '@/lib/utils'
 
 type GroupBy = 'workspace' | 'agent' | 'model'
+
+// Single place to swap once a sales@ alias exists on the product domain.
+const SALES_EMAIL = 'aziz@heal.dev'
 
 function isoStart(date: string): string {
   return new Date(`${date}T00:00:00`).toISOString()
@@ -52,7 +58,7 @@ const STATUS_STYLE: Record<BillingState['status'], string> = {
   TRIALING: 'bg-blue-500/10 text-blue-600 dark:text-blue-400',
   ACTIVE: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
   PAST_DUE: 'bg-red-500/10 text-red-600 dark:text-red-400',
-  CANCELED: 'bg-zinc-500/10 text-zinc-500',
+  CANCELED: 'bg-muted text-muted-foreground',
 }
 
 // Only offer plans strictly above the current one — never "upgrade" to your own
@@ -73,7 +79,9 @@ function Meter({
   fraction: number | null
 }) {
   const pct = fraction === null ? 100 : Math.round(fraction * 100)
-  const danger = fraction !== null && fraction >= 0.9
+  // At exactly full capacity (e.g. 1/1 seats) the meter is at a tier limit, not
+  // in an error state — show amber. Red is reserved for genuinely over capacity.
+  const danger = fraction !== null && fraction > 1
   const warn = fraction !== null && fraction >= 0.8 && !danger
   return (
     <div className="space-y-1.5">
@@ -86,21 +94,14 @@ function Meter({
           {value} <span className="text-muted-foreground">/ {limit}</span>
         </span>
       </div>
-      <div className="bg-muted h-2 overflow-hidden rounded-full">
-        <div
-          className={cn(
-            'h-full rounded-full transition-all',
-            fraction === null
-              ? 'bg-emerald-500/30'
-              : danger
-                ? 'bg-red-500'
-                : warn
-                  ? 'bg-amber-500'
-                  : 'bg-blue-500',
-          )}
-          style={{ width: `${Math.max(2, pct)}%` }}
-        />
-      </div>
+      <Progress
+        value={Math.min(100, Math.max(2, pct))}
+        className={cn(
+          fraction === null && '[&_[data-slot=progress-indicator]]:bg-emerald-500/30!',
+          warn && '[&_[data-slot=progress-indicator]]:bg-amber-500!',
+          danger && '[&_[data-slot=progress-indicator]]:bg-red-500!',
+        )}
+      />
     </div>
   )
 }
@@ -109,7 +110,15 @@ export default function BillingPage() {
   const [billing, setBilling] = useState<BillingState | null>(null)
   const [billingError, setBillingError] = useState<string | null>(null)
   const [acting, setActing] = useState(false)
-  const [notice, setNotice] = useState<string | null>(null)
+  // Surface the return from Stripe Checkout (webhook confirms the plan shortly
+  // after) — read once, on the client only (there's no checkout param on the server).
+  const [notice] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null
+    const outcome = new URLSearchParams(window.location.search).get('checkout')
+    if (outcome === 'success') return 'Checkout complete — your plan is up to date.'
+    if (outcome === 'cancel') return 'Checkout canceled — no changes made.'
+    return null
+  })
 
   const [summary, setSummary] = useState<CostSummary | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -117,48 +126,53 @@ export default function BillingPage() {
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
 
-  const loadBilling = useCallback(async () => {
-    try {
-      const first = await billingApi.get()
-      // Auto-sync from Stripe so the plan is always current (e.g. right after
-      // returning from Checkout) without any manual step. Best-effort.
-      if (first.configured) {
-        await billingApi.resync().catch(() => undefined)
-        setBilling(await billingApi.get())
-      } else {
-        setBilling(first)
-      }
-      setBillingError(null)
-    } catch (err) {
-      setBillingError(err instanceof Error ? err.message : 'Unable to load billing.')
+  useEffect(() => {
+    let active = true
+    billingApi
+      .get()
+      .then((first) =>
+        // Auto-sync from Stripe so the plan is always current (e.g. right after
+        // returning from Checkout) without any manual step. Best-effort.
+        first.configured
+          ? billingApi
+              .resync()
+              .catch(() => undefined)
+              .then(() => billingApi.get())
+          : first,
+      )
+      .then((res) => {
+        if (!active) return
+        setBilling(res)
+        setBillingError(null)
+      })
+      .catch((err) => {
+        if (active) setBillingError(err instanceof Error ? err.message : 'Unable to load billing.')
+      })
+    return () => {
+      active = false
     }
   }, [])
 
   useEffect(() => {
-    loadBilling()
-    // Surface the return from Stripe Checkout (webhook confirms the plan shortly after).
-    const outcome = new URLSearchParams(window.location.search).get('checkout')
-    if (outcome === 'success') setNotice('Checkout complete — your plan is up to date.')
-    else if (outcome === 'cancel') setNotice('Checkout canceled — no changes made.')
-  }, [loadBilling])
-
-  const load = useCallback(async () => {
-    try {
-      const res = await platformApi.costSummary({
+    let active = true
+    platformApi
+      .costSummary({
         groupBy,
         from: from ? isoStart(from) : undefined,
         to: to ? isoEnd(to) : undefined,
       })
-      setSummary(res)
-      setError(null)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load cost summary.')
+      .then((res) => {
+        if (!active) return
+        setSummary(res)
+        setError(null)
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Unable to load cost summary.')
+      })
+    return () => {
+      active = false
     }
   }, [groupBy, from, to])
-
-  useEffect(() => {
-    load()
-  }, [load])
 
   async function upgrade(plan: 'PRO' | 'TEAM') {
     setActing(true)
@@ -223,19 +237,21 @@ export default function BillingPage() {
                 </div>
                 <p className="text-muted-foreground mt-1 text-sm">
                   {billing.cancelAtPeriodEnd && billing.currentPeriodEnd
-                    ? `Cancels on ${new Date(billing.currentPeriodEnd).toLocaleDateString()}`
+                    ? `Cancels on ${new Date(billing.currentPeriodEnd).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`
                     : billing.currentPeriodEnd
-                      ? `Renews ${new Date(billing.currentPeriodEnd).toLocaleDateString()}`
+                      ? `Renews ${new Date(billing.currentPeriodEnd).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}`
                       : 'Current billing period'}
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
+                {/* One recommended action: the next tier up is filled, further tiers are quiet. */}
                 {billing.catalog
                   .filter((p) => p.selfServe && TIER_RANK[p.tier] > TIER_RANK[billing.plan])
-                  .map((p) => (
+                  .map((p, i) => (
                     <Button
                       key={p.tier}
                       size="sm"
+                      variant={i === 0 ? 'default' : 'outline'}
                       onClick={() => upgrade(p.tier as 'PRO' | 'TEAM')}
                       disabled={acting}
                     >
@@ -250,18 +266,30 @@ export default function BillingPage() {
                     Manage billing
                   </Button>
                 )}
+                {/* Enterprise isn't self-serve — give the highest tier a human path. */}
+                {billing.plan !== 'ENTERPRISE' && (
+                  <Button variant="outline" size="sm" asChild>
+                    <a
+                      href={`mailto:${SALES_EMAIL}?subject=${encodeURIComponent('Arken Enterprise')}`}
+                    >
+                      Enterprise — contact sales
+                    </a>
+                  </Button>
+                )}
               </div>
             </div>
 
             {!billing.configured && (
-              <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
-                Billing is not configured yet. Set STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET and
-                STRIPE_PRICE_PRO / STRIPE_PRICE_TEAM (test mode) in backend/.env to enable checkout.
-              </p>
+              <Alert>
+                <WarningCircleIcon />
+                <AlertDescription>
+                  Billing isn&apos;t set up yet. Please contact your administrator to enable it.
+                </AlertDescription>
+              </Alert>
             )}
 
             {u && (
-              <div className="grid gap-4 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <Meter
                   label="Runs this period"
                   icon={LightningIcon}
@@ -291,7 +319,13 @@ export default function BillingPage() {
 
       {/* Detailed cost breakdown (unchanged analytics) */}
       <div data-reveal className="flex flex-wrap items-end justify-between gap-4">
-        <h2 className="text-lg font-semibold tracking-tight">Cost breakdown</h2>
+        <div>
+          <h2 className="text-lg font-semibold tracking-tight">Cost breakdown</h2>
+          <p className="text-muted-foreground mt-1 text-sm">
+            The date range applies to this breakdown — plan meters above always show the
+            current billing period.
+          </p>
+        </div>
         <div className="flex flex-wrap items-end gap-2">
           <div className="space-y-1">
             <Label htmlFor="from" className="text-xs">
@@ -327,16 +361,15 @@ export default function BillingPage() {
         </Alert>
       )}
 
-      <div data-reveal className="grid gap-4 sm:grid-cols-3">
+      {/* House StatTile treatment: inline icon + uppercase label, mono figures. */}
+      <div data-reveal className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <Card>
           <CardContent>
-            <div className="flex items-center justify-between">
-              <span className="text-muted-foreground text-sm">Total cost</span>
-              <div className="bg-muted text-muted-foreground flex size-8 items-center justify-center rounded-lg">
-                <CoinsIcon className="size-4" />
-              </div>
+            <div className="text-muted-foreground flex items-center gap-1.5 text-[11px] font-medium tracking-wide uppercase">
+              <CoinsIcon className="size-3.5 shrink-0" weight="bold" />
+              Total cost
             </div>
-            <div className="mt-2 text-2xl font-semibold tracking-tight tabular-nums">
+            <div className="mt-2 font-mono text-2xl font-semibold tabular-nums">
               {totals ? formatCost(totals.costUsd) : '—'}
             </div>
             <p className="text-muted-foreground mt-1 text-xs">
@@ -346,26 +379,22 @@ export default function BillingPage() {
         </Card>
         <Card>
           <CardContent>
-            <div className="flex items-center justify-between">
-              <span className="text-muted-foreground text-sm">Input tokens</span>
-              <div className="bg-muted text-muted-foreground flex size-8 items-center justify-center rounded-lg">
-                <StackIcon className="size-4" />
-              </div>
+            <div className="text-muted-foreground flex items-center gap-1.5 text-[11px] font-medium tracking-wide uppercase">
+              <StackIcon className="size-3.5 shrink-0" weight="bold" />
+              Input tokens
             </div>
-            <div className="mt-2 text-2xl font-semibold tracking-tight tabular-nums">
+            <div className="mt-2 font-mono text-2xl font-semibold tabular-nums">
               {totals ? formatTokens(totals.inputTokens) : '—'}
             </div>
           </CardContent>
         </Card>
         <Card>
           <CardContent>
-            <div className="flex items-center justify-between">
-              <span className="text-muted-foreground text-sm">Output tokens</span>
-              <div className="bg-muted text-muted-foreground flex size-8 items-center justify-center rounded-lg">
-                <CpuIcon className="size-4" />
-              </div>
+            <div className="text-muted-foreground flex items-center gap-1.5 text-[11px] font-medium tracking-wide uppercase">
+              <CpuIcon className="size-3.5 shrink-0" weight="bold" />
+              Output tokens
             </div>
-            <div className="mt-2 text-2xl font-semibold tracking-tight tabular-nums">
+            <div className="mt-2 font-mono text-2xl font-semibold tabular-nums">
               {totals ? formatTokens(totals.outputTokens) : '—'}
             </div>
           </CardContent>
@@ -374,10 +403,10 @@ export default function BillingPage() {
 
       <Card data-reveal>
         <CardContent>
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="font-semibold">Breakdown</h2>
+          {/* The section already carries the "Cost breakdown" heading — one label, not two. */}
+          <div className="mb-4 flex items-center justify-end">
             <Select value={groupBy} onValueChange={(v) => setGroupBy(v as GroupBy)}>
-              <SelectTrigger className="w-40">
+              <SelectTrigger className="w-40" aria-label="Group breakdown by">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -391,9 +420,16 @@ export default function BillingPage() {
           {summary === null ? (
             <Skeleton className="h-32 w-full" />
           ) : summary.breakdown.length === 0 ? (
-            <p className="text-muted-foreground py-10 text-center text-sm">
-              No LLM usage in this period yet.
-            </p>
+            <EmptyCta
+              icon={LightningIcon}
+              title="No usage yet"
+              body="Run an agent and every LLM call lands here, priced to the token."
+              action={
+                <Button size="sm" variant="outline" asChild>
+                  <Link href="/dashboard/workspaces">Open a workspace</Link>
+                </Button>
+              }
+            />
           ) : (
             <Table>
               <TableHeader>
@@ -406,17 +442,23 @@ export default function BillingPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {summary.breakdown.map((row) => (
-                  <TableRow key={row.key}>
-                    <TableCell className="font-medium">{row.label}</TableCell>
-                    <TableCell className="tabular-nums">{row.calls}</TableCell>
-                    <TableCell className="tabular-nums">{formatTokens(row.inputTokens)}</TableCell>
-                    <TableCell className="tabular-nums">{formatTokens(row.outputTokens)}</TableCell>
-                    <TableCell className="text-right font-medium tabular-nums">
-                      {formatCost(row.costUsd)}
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {summary.breakdown.map((row) => {
+                  // The server folds everything past the top 50 spenders into a
+                  // single "Other" rollup — render it muted and non-interactive
+                  // so it reads as an aggregate, not a real workspace/agent/model.
+                  const isOther = row.key === '__other__'
+                  return (
+                    <TableRow key={row.key} className={cn(isOther && 'text-muted-foreground')}>
+                      <TableCell className={cn(!isOther && 'font-medium')}>{row.label}</TableCell>
+                      <TableCell className="tabular-nums">{row.calls}</TableCell>
+                      <TableCell className="tabular-nums">{formatTokens(row.inputTokens)}</TableCell>
+                      <TableCell className="tabular-nums">{formatTokens(row.outputTokens)}</TableCell>
+                      <TableCell className={cn('text-right tabular-nums', !isOther && 'font-medium')}>
+                        {formatCost(row.costUsd)}
+                      </TableCell>
+                    </TableRow>
+                  )
+                })}
               </TableBody>
             </Table>
           )}

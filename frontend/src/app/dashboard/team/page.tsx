@@ -2,9 +2,12 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import {
+  ArrowClockwiseIcon,
+  CheckCircleIcon,
   CircleNotchIcon,
   CrownIcon,
   EnvelopeSimpleIcon,
+  MagnifyingGlassIcon,
   PaperPlaneTiltIcon,
   TrashIcon,
   UsersIcon,
@@ -51,6 +54,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { EmptyCta } from '@/components/empty-cta'
 import { Reveal } from '@/components/reveal'
 import { useAuth } from '@/lib/auth'
 import { teamApi, type TeamInvitation, type TeamMember, type TeamRole } from '@/lib/platform-api'
@@ -79,8 +83,10 @@ function RoleBadge({ role }: { role: TeamRole }) {
 export default function TeamPage() {
   const { user } = useAuth()
   const [members, setMembers] = useState<TeamMember[] | null>(null)
+  const [memberQuery, setMemberQuery] = useState('')
   const [invitations, setInvitations] = useState<TeamInvitation[]>([])
   const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [pending, setPending] = useState<string | null>(null)
 
   const [inviteOpen, setInviteOpen] = useState(false)
@@ -110,6 +116,8 @@ export default function TeamPage() {
   const me = members?.find((m) => m.id === user?.id)
   const isOwner = me?.role === 'OWNER'
   const canManage = me?.role === 'OWNER' || me?.role === 'ADMIN'
+  const membersHaveActions =
+    canManage && (members ?? []).some((m) => m.id !== user?.id && (m.role !== 'OWNER' || isOwner))
 
   async function handleInvite(e: FormEvent) {
     e.preventDefault()
@@ -131,11 +139,27 @@ export default function TeamPage() {
   async function handleRevoke(id: string) {
     setPending(`revoke:${id}`)
     setError(null)
+    setNotice(null)
     try {
       await teamApi.revoke(id)
       await load()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to revoke the invitation.')
+    } finally {
+      setPending(null)
+    }
+  }
+
+  async function handleResend(inv: TeamInvitation) {
+    setPending(`resend:${inv.id}`)
+    setError(null)
+    setNotice(null)
+    try {
+      await teamApi.resendInvitation(inv.id)
+      setNotice(`Invitation re-sent to ${inv.email}.`)
+      await load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to resend the invitation.')
     } finally {
       setPending(null)
     }
@@ -194,13 +218,37 @@ export default function TeamPage() {
         </Alert>
       )}
 
+      {notice && (
+        <Alert variant="success" data-reveal>
+          <CheckCircleIcon weight="fill" />
+          <AlertDescription>{notice}</AlertDescription>
+        </Alert>
+      )}
+
       <Card data-reveal>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <UsersIcon className="text-muted-foreground" />
-            Members
-          </CardTitle>
-          <CardDescription>Everyone with access to this organization</CardDescription>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <CardTitle className="flex items-center gap-2">
+                <UsersIcon className="text-muted-foreground" />
+                Members
+              </CardTitle>
+              <CardDescription>Everyone with access to this organization</CardDescription>
+            </div>
+            {/* Client-side filter appears once the list is long enough to warrant it. */}
+            {members && members.length >= 8 && (
+              <div className="relative w-full sm:w-64">
+                <MagnifyingGlassIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
+                <Input
+                  value={memberQuery}
+                  onChange={(e) => setMemberQuery(e.target.value)}
+                  placeholder="Filter by name or email"
+                  aria-label="Filter members"
+                  className="pl-8"
+                />
+              </div>
+            )}
+          </div>
         </CardHeader>
         <CardContent>
           {members === null ? (
@@ -220,7 +268,16 @@ export default function TeamPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {members.map((m) => (
+                {members
+                  .filter((m) => {
+                    const q = memberQuery.trim().toLowerCase()
+                    return (
+                      !q ||
+                      m.name.toLowerCase().includes(q) ||
+                      m.email.toLowerCase().includes(q)
+                    )
+                  })
+                  .map((m) => (
                   <TableRow key={m.id}>
                     <TableCell className="font-medium">
                       {m.name}
@@ -312,7 +369,20 @@ export default function TeamPage() {
                     </TableCell>
                     {canManage && (
                       <TableCell>
-                        <div className="flex justify-end">
+                        <div className="flex justify-end gap-1">
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={pending !== null}
+                            onClick={() => handleResend(inv)}
+                          >
+                            {pending === `resend:${inv.id}` ? (
+                              <CircleNotchIcon className="animate-spin" />
+                            ) : (
+                              <ArrowClockwiseIcon />
+                            )}
+                            Resend
+                          </Button>
                           <Button
                             variant="ghost"
                             size="icon-sm"

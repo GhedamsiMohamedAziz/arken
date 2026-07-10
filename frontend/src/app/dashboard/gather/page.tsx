@@ -1,6 +1,7 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import Link from 'next/link'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BroadcastIcon,
   CpuIcon,
@@ -12,6 +13,7 @@ import {
   PauseIcon,
   PlayIcon,
   PlugsConnectedIcon,
+  PlusIcon,
   RobotIcon,
   ShareNetworkIcon,
   TerminalWindowIcon,
@@ -58,6 +60,7 @@ import {
   mapTriggerRun,
   matchesSource,
 } from '@/lib/gather-events'
+import { useWorkspaceSelection } from '@/lib/use-workspace-selection'
 import { cn } from '@/lib/utils'
 
 /* Domain model + pure mapping/formatting logic live in @/lib/gather-events
@@ -171,9 +174,9 @@ type Conn = 'connecting' | 'live' | 'degraded' | 'offline'
 /* Page                                                                */
 /* ================================================================== */
 
-export default function GatherPage() {
+function GatherPageInner() {
   const [workspaces, setWorkspaces] = useState<Workspace[] | null>(null)
-  const [workspaceId, setWorkspaceId] = useState('')
+  const [workspaceId, setWorkspaceId] = useWorkspaceSelection(workspaces)
 
   const [events, setEvents] = useState<GEvent[]>([])
   const [runs, setRuns] = useState<Run[]>([])
@@ -188,7 +191,9 @@ export default function GatherPage() {
   const [conn, setConn] = useState<Conn>('connecting')
   const [paused, setPaused] = useState(false)
   const [newCount, setNewCount] = useState(0)
-  const [, forceTick] = useState(0)
+  // Ticking "now" (seeded once, advanced by the 1s interval) so "Xs ago" and
+  // per-minute rates stay fresh without reading Date.now() during render.
+  const [now, setNow] = useState<number>(() => Date.now())
 
   // Filters
   const [fSource, setFSource] = useState('all')
@@ -262,27 +267,23 @@ export default function GatherPage() {
     [pushEvents, unsubscribeRun],
   )
 
-  /* Pick workspaces once. */
+  /* Load workspaces once — selection is resolved by useWorkspaceSelection. */
   useEffect(() => {
     platformApi
       .listWorkspaces()
       .then(({ workspaces }) => {
         const usable = workspaces.filter((w) => w.status !== 'DELETED')
         setWorkspaces(usable)
-        const preferred = usable.find((w) => w.status === 'RUNNING') ?? usable[0]
-        if (preferred) setWorkspaceId(preferred.id)
-        else setReady(true)
+        if (usable.length === 0) setReady(true)
       })
       .catch((e) => setError(e instanceof Error ? e.message : 'Failed to load workspaces'))
   }, [])
 
-  /* Poll the real intake surface + manage SSE subscriptions per workspace. */
-  useEffect(() => {
-    if (!workspaceId) return
-    let cancelled = false
-    const localSubs = subs.current
-
-    // Fresh workspace → wipe the buffer and dedupe/run caches before polling.
+  /* Fresh workspace → wipe the buffer and UI state before polling. Done during
+   * render (keyed on workspaceId) so there's no setState-in-effect. */
+  const [loadedWs, setLoadedWs] = useState(workspaceId)
+  if (loadedWs !== workspaceId) {
+    setLoadedWs(workspaceId)
     setReady(false)
     setConn('connecting')
     setError(null)
@@ -291,6 +292,15 @@ export default function GatherPage() {
     setPaused(false)
     setFrozenEvents(null)
     setSrcSel(null)
+  }
+
+  /* Poll the real intake surface + manage SSE subscriptions per workspace. */
+  useEffect(() => {
+    if (!workspaceId) return
+    let cancelled = false
+    const localSubs = subs.current
+
+    // Clear the dedupe/run-name caches for the new workspace before polling.
     seen.current.clear()
     runName.current.clear()
 
@@ -396,13 +406,12 @@ export default function GatherPage() {
 
   /* Tick every second so "Xs ago" and per-minute rates stay fresh. */
   useEffect(() => {
-    const t = setInterval(() => forceTick((n) => n + 1), 1000)
+    const t = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(t)
   }, [])
 
   /* ---- Derived: real sources (Zone A) ---- */
   const sources: GSource[] = useMemo(() => {
-    const now = Date.now()
     const inWindow = (iso: string) => now - new Date(iso).getTime() <= RATE_WINDOW_MS
 
     // MCP servers — rate/errors from real tool_call events in the buffer.
@@ -471,11 +480,10 @@ export default function GatherPage() {
     })
 
     return [...mcp, ...web, ...cron]
-  }, [servers, hooks, schedules, triggerRuns, events])
+  }, [servers, hooks, schedules, triggerRuns, events, now])
 
   /* ---- Derived: metrics strip (real) ---- */
   const metrics = useMemo(() => {
-    const now = Date.now()
     const last10 = events.filter((e) => now - new Date(e.ts).getTime() <= 10_000)
     const lastMin = events.filter((e) => now - new Date(e.ts).getTime() <= RATE_WINDOW_MS)
     return {
@@ -486,7 +494,7 @@ export default function GatherPage() {
       activeRuns: runs.filter((r) => r.status === 'RUNNING' || r.status === 'QUEUED').length,
       anomalies: lastMin.filter((e) => e.anomaly).length,
     }
-  }, [events, sources, runs])
+  }, [events, sources, runs, now])
 
   /* ---- Derived: filtered + sorted display slice ---- */
   const rows = useMemo(() => {
@@ -544,7 +552,7 @@ export default function GatherPage() {
     }
   }
 
-  /* ---- Loading (mirrors the real layout below: bar → metrics → hero → stream) ---- */
+  /* ---- Loading (mirrors the real layout below: bar → hero → metrics → stream) ---- */
   if (!ready && workspaceId) {
     return (
       <div className="w-full space-y-4 p-1">
@@ -552,12 +560,12 @@ export default function GatherPage() {
           <Skeleton className="h-10 w-48" />
           <Skeleton className="h-8 w-52 rounded-xl" />
         </div>
+        <Skeleton className="rounded-2xl" style={{ height: 'calc(min(48vh, 440px) + 6rem)' }} />
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6">
           {Array.from({ length: 6 }).map((_, i) => (
             <Skeleton key={i} className="h-[70px] rounded-2xl" />
           ))}
         </div>
-        <Skeleton className="rounded-2xl" style={{ height: 'calc(min(48vh, 440px) + 6rem)' }} />
         <Skeleton className="h-[28rem] rounded-2xl" />
       </div>
     )
@@ -606,7 +614,7 @@ export default function GatherPage() {
               <ConnChip conn={conn} />
             </h1>
             <p className="text-muted-foreground text-sm">
-              Intelligence intake — real events from runs, MCP tools & triggers
+              Intelligence intake — real events from runs, tools &amp; triggers
             </p>
           </div>
         </div>
@@ -634,18 +642,6 @@ export default function GatherPage() {
         </div>
       )}
 
-      {/* Metrics strip (real) */}
-      {!noWorkspace && (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6" data-reveal>
-          <Metric label="Events/sec" value={metrics.perSec < 0.1 ? '0' : metrics.perSec.toFixed(1)} icon={BroadcastIcon} />
-          <Metric label="Events/min" value={String(metrics.perMin)} icon={LightningIcon} />
-          <Metric label="Active sources" value={`${metrics.activeSources}/${metrics.totalSources}`} icon={PlugsConnectedIcon} />
-          <Metric label="Active runs" value={String(metrics.activeRuns)} icon={RobotIcon} spin={metrics.activeRuns > 0} />
-          <Metric label="Buffer" value={String(events.length)} icon={CubeIcon} />
-          <Metric label="Anomalies" value={String(metrics.anomalies)} icon={WarningIcon} tone={metrics.anomalies > 0 ? 'bad' : 'neutral'} />
-        </div>
-      )}
-
       {noWorkspace ? (
         <div className="bg-card/60 ring-foreground/10 flex min-h-72 flex-col items-center justify-center gap-2 rounded-2xl text-center ring-1" data-reveal>
           <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-2xl">
@@ -653,13 +649,29 @@ export default function GatherPage() {
           </div>
           <h2 className="mt-2 text-lg font-semibold">No workspace to gather from</h2>
           <p className="text-muted-foreground max-w-sm text-sm">
-            Create a workspace, connect MCP servers or triggers, and run an agent — intake events start flowing here.
+            Create a workspace, connect tool servers or triggers, and run an agent — intake events start flowing here.
           </p>
+          <Button className="mt-4" asChild>
+            <Link href="/dashboard/workspaces">
+              <PlusIcon />
+              Create a workspace
+            </Link>
+          </Button>
         </div>
       ) : (
         <>
           {/* OpenCode Office — embedded pixel-agents webview (hero) */}
           <PixelAgentsOffice agents={agents} runs={runs} events={events} triggerRuns={triggerRuns} conn={conn} onAgentClick={handleOfficeAgentClick} />
+
+          {/* Metrics strip (real) */}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-6" data-reveal>
+            <Metric label="Events/sec" value={metrics.perSec < 0.1 ? '0' : metrics.perSec.toFixed(1)} icon={BroadcastIcon} />
+            <Metric label="Events/min" value={String(metrics.perMin)} icon={LightningIcon} />
+            <Metric label="Active sources" value={`${metrics.activeSources}/${metrics.totalSources}`} icon={PlugsConnectedIcon} />
+            <Metric label="Active runs" value={String(metrics.activeRuns)} icon={RobotIcon} spin={metrics.activeRuns > 0} />
+            <Metric label="Buffered events" value={String(events.length)} icon={CubeIcon} />
+            <Metric label="Anomalies" value={String(metrics.anomalies)} icon={WarningIcon} tone={metrics.anomalies > 0 ? 'bad' : 'neutral'} />
+          </div>
 
           {/* Live intake stream */}
           <section className="bg-card/60 ring-foreground/10 flex min-h-[28rem] flex-col rounded-2xl ring-1 backdrop-blur-sm" data-reveal>
@@ -745,18 +757,26 @@ export default function GatherPage() {
 
             <footer className="text-muted-foreground flex items-center justify-between border-t px-3 py-2 text-[11px]">
               <span>
-                showing {rows.length} of {events.length} buffered
+                {rows.length} of {events.length} events in view
                 {paused && ' · paused'}
               </span>
               <span className="flex items-center gap-1">
                 <CpuIcon className="size-3" />
-                embeddings & semantic scoring — à connecter
+                live activity stream
               </span>
             </footer>
           </section>
         </>
       )}
     </Reveal>
+  )
+}
+
+export default function GatherPage() {
+  return (
+    <Suspense>
+      <GatherPageInner />
+    </Suspense>
   )
 }
 
@@ -885,10 +905,14 @@ function PixelAgentsOffice({
     const m = msg as { type?: string; id?: string }
     const win = iframeRef.current?.contentWindow
     if (!win) {
-      console.warn('[OpenCodeOffice] iframe not mounted — dropped', m.type, m.id ?? '')
+      if (process.env.NODE_ENV !== 'production') {
+        console.warn('[OpenCodeOffice] iframe not mounted — dropped', m.type, m.id ?? '')
+      }
       return
     }
-    console.log('[OpenCodeOffice] → iframe', m.type, m.id ?? '', msg)
+    if (process.env.NODE_ENV !== 'production') {
+      console.log('[OpenCodeOffice] → iframe', m.type, m.id ?? '', msg)
+    }
     win.postMessage(msg, '*')
   }, [])
 
@@ -896,11 +920,13 @@ function PixelAgentsOffice({
   useEffect(() => {
     const onMsg = (e: MessageEvent) => {
       const t = (e.data as { type?: string } | null)?.type
-      if (typeof t === 'string' && t.startsWith('pixel-agents:')) {
+      if (process.env.NODE_ENV !== 'production' && typeof t === 'string' && t.startsWith('pixel-agents:')) {
         console.log('[OpenCodeOffice] ← iframe', t, e.data)
       }
       if (t === 'pixel-agents:ready') {
-        console.log('[OpenCodeOffice] office READY — will push initial state')
+        if (process.env.NODE_ENV !== 'production') {
+          console.log('[OpenCodeOffice] office READY — will push initial state')
+        }
         setOfficeReady(true)
       }
       // Click-through: the office sends back the ORIGINAL host agent id string.
@@ -926,11 +952,13 @@ function PixelAgentsOffice({
   // Push the live model into the iframe whenever it changes (and on ready).
   useEffect(() => {
     if (!officeReady) return
-    console.log(
-      `[OpenCodeOffice] sync: ${model.length} agent(s)`,
-      model.map((w) => `${w.name}=${w.state}${w.tool ? `(${w.tool})` : ''}`),
-    )
-    if (model.length === 0) {
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(
+        `[OpenCodeOffice] sync: ${model.length} agent(s)`,
+        model.map((w) => `${w.name}=${w.state}${w.tool ? `(${w.tool})` : ''}`),
+      )
+    }
+    if (process.env.NODE_ENV !== 'production' && model.length === 0) {
       console.warn('[OpenCodeOffice] no agents in model — office will be empty (check listAgents / workspace)')
     }
     post({
@@ -961,7 +989,9 @@ function PixelAgentsOffice({
       activeVisits.add(edge.key)
       if (!sentVisits.current.has(edge.key)) {
         sentVisits.current.add(edge.key)
-        console.log(`[OpenCodeOffice] delegation: ${edge.from} → ${edge.to} (walk-over)`)
+        if (process.env.NODE_ENV !== 'production') {
+          console.log(`[OpenCodeOffice] delegation: ${edge.from} → ${edge.to} (walk-over)`)
+        }
         post({ type: 'pixel-agents:visitAgent', id: edge.from, targetId: edge.to })
       }
     }
@@ -983,7 +1013,7 @@ function PixelAgentsOffice({
         <div className="flex flex-wrap items-center gap-2">
           <div className="text-muted-foreground flex items-center gap-2 text-xs font-medium tracking-wide uppercase">
             <TerminalWindowIcon className="size-4" weight="bold" />
-            OpenCode Office
+            Agent office
           </div>
           <ConnChip conn={conn} />
           {incoming > 0 && (
@@ -1021,7 +1051,7 @@ function PixelAgentsOffice({
           <iframe
             ref={iframeRef}
             src={PIXEL_AGENTS_SRC}
-            title="OpenCode Office — pixel-agents"
+            title="Live agent office"
             className="block w-full border-0 bg-[#0e1116]"
             style={{ height: 'min(48vh, 440px)' }}
           />

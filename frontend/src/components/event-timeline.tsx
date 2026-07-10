@@ -51,28 +51,94 @@ const TYPES: RunEventType[] = [
   'RUN_FAILED',
 ]
 
+const EVENT_LABEL: Record<RunEventType, string> = {
+  RUN_STARTED: 'Run started',
+  RUN_PROGRESS: 'Run progress',
+  LLM_CALL: 'LLM call',
+  TOOL_CALL: 'Tool call',
+  FILE_WRITE: 'File write',
+  AGENT_SWITCH: 'Agent switch',
+  RUN_COMPLETED: 'Run completed',
+  RUN_FAILED: 'Run failed',
+}
+
+const TYPE_LABEL: Record<string, string> = {
+  PLANNER: 'Planner',
+  DEVELOPER: 'Developer',
+  QA: 'QA',
+  REVIEWER: 'Reviewer',
+  MARKETING: 'Marketing',
+  CUSTOM: 'Custom',
+}
+
+const KIND_LABEL: Record<string, string> = {
+  SINGLE: 'single agent',
+  WORKFLOW_STEP: 'workflow step',
+  DELEGATED: 'delegated run',
+}
+
+const PROVIDER_LABEL: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+}
+
+const REASON_LABEL: Record<string, string> = {
+  TIMEOUT: 'timed out',
+  ERROR: 'error',
+  CANCELLED: 'cancelled',
+}
+
 function describe(event: RunEvent): string {
   const p = event.payload
   switch (event.type) {
-    case 'RUN_STARTED':
-      return `Run started — ${String(p.agentType ?? '')} (${String(p.model ?? '')}, ${String(p.kind ?? '')})`
+    case 'RUN_STARTED': {
+      const agentType = String(p.agentType ?? '')
+      const kind = String(p.kind ?? '')
+      return `Run started — ${TYPE_LABEL[agentType] ?? agentType} (${String(p.model ?? '')}, ${KIND_LABEL[kind] ?? kind})`
+    }
     case 'RUN_PROGRESS':
       return String(p.message ?? '')
-    case 'LLM_CALL':
-      return `${String(p.provider)} · ${String(p.model)} · ${p.durationMs}ms`
+    case 'LLM_CALL': {
+      const provider = String(p.provider)
+      const providerLabel =
+        PROVIDER_LABEL[provider] ?? provider.charAt(0).toUpperCase() + provider.slice(1)
+      return `${providerLabel} · ${String(p.model)} · ${p.durationMs}ms`
+    }
     case 'TOOL_CALL':
-      return `${String(p.server)}/${String(p.tool)} ${p.success ? 'ok' : 'FAILED'} · ${p.durationMs}ms`
+      return `${String(p.server)}/${String(p.tool)} ${p.success ? 'succeeded' : 'failed'} · ${p.durationMs}ms`
     case 'FILE_WRITE':
       return `${String(p.path)} (${p.bytes} bytes)`
     case 'AGENT_SWITCH':
-      return `delegated to child run ${String(p.childRunId).slice(0, 8)}… (depth ${p.depth})`
+      return `Delegated to child run ${String(p.childRunId).slice(0, 8)}… (depth ${p.depth})`
     case 'RUN_COMPLETED':
-      return `Run completed — exit ${p.exitCode}`
+      return p.exitCode === 0 ? 'Run completed' : `Run completed — exit code ${p.exitCode}`
     case 'RUN_FAILED': {
       const message = String(p.errorMessage ?? '')
-      return `Run failed (${String(p.reason)}) — ${message.slice(0, 200)}`
+      const reason = String(p.reason)
+      return `Run failed (${REASON_LABEL[reason] ?? reason.toLowerCase()}) — ${message.slice(0, 200)}`
     }
   }
+}
+
+/** One event line — shared by the live timeline and the replay player. */
+export function EventRow({ event }: { event: RunEvent }) {
+  const { icon: Icon, className } = ICONS[event.type]
+  return (
+    <div className="hover:bg-muted/60 flex items-start gap-2.5 rounded-lg px-2 py-1.5 text-sm">
+      <Icon weight="fill" className={cn('mt-0.5 size-4 shrink-0', className)} />
+      <div className="min-w-0 flex-1">
+        <span className="break-words">{describe(event)}</span>
+        {event.type === 'LLM_CALL' && (
+          <span className="text-muted-foreground ml-2 text-xs tabular-nums">
+            {formatTokens(Number(event.payload.inputTokens ?? 0))} in /{' '}
+            {formatTokens(Number(event.payload.outputTokens ?? 0))} out ·{' '}
+            {formatCost(Number(event.payload.costUsd ?? 0))}
+          </span>
+        )}
+      </div>
+      <span className="text-muted-foreground shrink-0 font-mono text-[10px]">#{event.seq}</span>
+    </div>
+  )
 }
 
 export function EventTimeline({ runId }: { runId: string }) {
@@ -82,9 +148,14 @@ export function EventTimeline({ runId }: { runId: string }) {
   const [ended, setEnded] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
+  const [loadedRunId, setLoadedRunId] = useState(runId)
+  if (loadedRunId !== runId) {
+    setLoadedRunId(runId)
     setEvents([])
     setEnded(false)
+  }
+
+  useEffect(() => {
     const stop = streamRunEvents(runId, (msg) => {
       if (msg.kind === 'event') {
         setEvents((prev) => {
@@ -117,7 +188,7 @@ export function EventTimeline({ runId }: { runId: string }) {
             <SelectItem value={ALL}>All events ({events.length})</SelectItem>
             {TYPES.map((t) => (
               <SelectItem key={t} value={t}>
-                {t.replaceAll('_', ' ').toLowerCase()}
+                {EVENT_LABEL[t]}
               </SelectItem>
             ))}
           </SelectContent>
@@ -139,30 +210,7 @@ export function EventTimeline({ runId }: { runId: string }) {
             {ended ? 'No events for this run.' : 'Waiting for events…'}
           </p>
         ) : (
-          visible.map((event) => {
-            const { icon: Icon, className } = ICONS[event.type]
-            return (
-              <div
-                key={event.seq}
-                className="hover:bg-muted/60 flex items-start gap-2.5 rounded-lg px-2 py-1.5 text-sm"
-              >
-                <Icon weight="fill" className={cn('mt-0.5 size-4 shrink-0', className)} />
-                <div className="min-w-0 flex-1">
-                  <span className="break-words">{describe(event)}</span>
-                  {event.type === 'LLM_CALL' && (
-                    <span className="text-muted-foreground ml-2 text-xs tabular-nums">
-                      {formatTokens(Number(event.payload.inputTokens ?? 0))} in /{' '}
-                      {formatTokens(Number(event.payload.outputTokens ?? 0))} out ·{' '}
-                      {formatCost(Number(event.payload.costUsd ?? 0))}
-                    </span>
-                  )}
-                </div>
-                <span className="text-muted-foreground shrink-0 font-mono text-[10px]">
-                  #{event.seq}
-                </span>
-              </div>
-            )
-          })
+          visible.map((event) => <EventRow key={event.seq} event={event} />)
         )}
       </div>
     </div>

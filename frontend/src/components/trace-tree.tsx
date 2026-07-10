@@ -1,12 +1,25 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { CaretDownIcon, CaretRightIcon, TreeStructureIcon, WrenchIcon } from '@phosphor-icons/react'
+import {
+  CaretDownIcon,
+  CaretRightIcon,
+  TreeStructureIcon,
+  WarningCircleIcon,
+  WrenchIcon,
+} from '@phosphor-icons/react'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { StatusBadge, formatCost, formatTokens } from '@/components/status-badge'
 import { phase2Api, type TraceNode } from '@/lib/platform-api'
 import { cn } from '@/lib/utils'
+
+const KIND_LABEL: Record<string, string> = {
+  SINGLE: 'single agent',
+  WORKFLOW_STEP: 'workflow step',
+  DELEGATED: 'delegated',
+}
 
 function Node({ node, depth }: { node: TraceNode; depth: number }) {
   const [open, setOpen] = useState(depth === 0)
@@ -30,7 +43,7 @@ function Node({ node, depth }: { node: TraceNode; depth: number }) {
         )}
         <span className="font-medium">{node.run.agentName}</span>
         <Badge variant="secondary" className="text-[10px]">
-          {node.run.kind.toLowerCase()}
+          {KIND_LABEL[node.run.kind] ?? node.run.kind.replaceAll('_', ' ').toLowerCase()}
           {node.run.stepOrder !== null && ` #${node.run.stepOrder}`}
         </Badge>
         <StatusBadge status={node.run.status} />
@@ -58,7 +71,7 @@ function Node({ node, depth }: { node: TraceNode; depth: number }) {
           )}
           {node.events.length > 0 && (
             <div className="text-muted-foreground ml-8 text-xs">
-              {node.events.length} events · seq 1–{node.events[node.events.length - 1]?.seq}
+              {node.events.length} events · #1–#{node.events[node.events.length - 1]?.seq}
             </div>
           )}
           {node.children.map((child) => (
@@ -78,10 +91,18 @@ export function TraceTree({ runId }: { runId: string }) {
     phase2Api
       .getRunTrace(runId)
       .then(setTrace)
-      .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load trace.'))
+      .catch((err) =>
+        setError(err instanceof Error ? err.message : 'Unable to load the execution tree.'),
+      )
   }, [runId])
 
-  if (error) return <p className="text-destructive text-sm">{error}</p>
+  if (error)
+    return (
+      <Alert variant="destructive">
+        <WarningCircleIcon />
+        <AlertDescription>{error}</AlertDescription>
+      </Alert>
+    )
   if (!trace) return <Skeleton className="h-32 w-full" />
 
   return (

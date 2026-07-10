@@ -36,11 +36,24 @@ export function Notifications() {
   }, [])
 
   useEffect(() => {
-    load()
+    let active = true
+    api
+      .notifications()
+      .then((res) => {
+        if (!active) return
+        setItems(res.notifications)
+        setUnread(res.unread)
+      })
+      .catch(() => {
+        // Ignore — the bell just won't show a badge if the fetch fails.
+      })
     // Poll so notifications from background events (workflows, triggers, MCP)
     // surface without a manual refresh.
     const timer = setInterval(load, 30_000)
-    return () => clearInterval(timer)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
   }, [load])
 
   async function markAllRead() {
@@ -52,7 +65,12 @@ export function Notifications() {
   return (
     <DropdownMenu onOpenChange={(open) => open && load()}>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" aria-label="Notifications" className="relative">
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label={unread > 0 ? `Notifications (${unread} unread)` : 'Notifications'}
+          className="relative"
+        >
           <BellIcon />
           {unread > 0 && (
             <span className="bg-destructive border-background absolute top-1.5 right-1.5 size-2 rounded-full border-2" />
@@ -72,7 +90,7 @@ export function Notifications() {
 
         {items.length === 0 ? (
           <div className="text-muted-foreground px-4 py-10 text-center text-sm">
-            You&apos;re all caught up 🎉
+            You&apos;re all caught up.
           </div>
         ) : (
           <ul className="max-h-80 overflow-y-auto py-1">

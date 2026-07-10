@@ -1,9 +1,12 @@
 'use client'
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { Suspense, useCallback, useEffect, useState, type FormEvent } from 'react'
+import Link from 'next/link'
 import {
+  ArrowClockwiseIcon,
   CircleNotchIcon,
   CodeIcon,
+  CubeIcon,
   PencilSimpleIcon,
   PlusIcon,
   RobotIcon,
@@ -51,9 +54,11 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
+import { EmptyCta } from '@/components/empty-cta'
 import { Reveal } from '@/components/reveal'
 import { formatRelative } from '@/components/status-badge'
 import { platformApi, type Agent, type Workspace } from '@/lib/platform-api'
+import { useWorkspaceSelection } from '@/lib/use-workspace-selection'
 import { cn } from '@/lib/utils'
 
 const TYPE_STYLE: Record<string, string> = {
@@ -65,9 +70,24 @@ const TYPE_STYLE: Record<string, string> = {
   CUSTOM: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400',
 }
 
-export default function AgentsPage() {
+const TYPE_LABEL: Record<string, string> = {
+  PLANNER: 'Planner',
+  DEVELOPER: 'Developer',
+  QA: 'QA',
+  REVIEWER: 'Reviewer',
+  MARKETING: 'Marketing',
+  CUSTOM: 'Custom',
+}
+
+const ALL_WORKSPACES = '__all__'
+
+function AgentsPageInner() {
   const [workspaces, setWorkspaces] = useState<Workspace[] | null>(null)
-  const [workspaceId, setWorkspaceId] = useState('')
+  const [workspaceId, setWorkspaceId] = useWorkspaceSelection(workspaces)
+  // Tenant-wide view is tracked separately so it never flows through the
+  // workspace-selection hook (which only accepts real workspace ids).
+  const [allWorkspaces, setAllWorkspaces] = useState(false)
+  const [models, setModels] = useState<string[] | null>(null)
   const [agents, setAgents] = useState<Agent[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState<string | null>(null)
@@ -77,39 +97,78 @@ export default function AgentsPage() {
   const [viewing, setViewing] = useState<Agent | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<Agent | null>(null)
 
-  const [form, setForm] = useState({ name: '', model: 'claude-sonnet-4-6', systemPrompt: '' })
+  const [form, setForm] = useState({ name: '', model: 'claude-sonnet-5', systemPrompt: '' })
   const [formError, setFormError] = useState<string | null>(null)
 
   useEffect(() => {
     platformApi
       .listWorkspaces()
-      .then(({ workspaces }) => {
-        setWorkspaces(workspaces)
-        if (workspaces.length > 0) setWorkspaceId((prev) => prev || workspaces[0].id)
-      })
+      .then(({ workspaces }) => setWorkspaces(workspaces))
       .catch((err) =>
         setError(err instanceof Error ? err.message : 'Unable to load workspaces.'),
       )
   }, [])
 
+  // Curated model catalog — fetched once; forms fall back gracefully if it fails.
+  useEffect(() => {
+    platformApi
+      .listModels()
+      .then(({ models }) => setModels(models))
+      .catch(() => setModels([]))
+  }, [])
+
   const load = useCallback(async () => {
-    if (!workspaceId) return
     try {
-      const { agents } = await platformApi.listAgents(workspaceId)
-      setAgents(agents)
+      if (allWorkspaces) {
+        const { agents } = await platformApi.listAllAgents()
+        setAgents(agents)
+      } else {
+        if (!workspaceId) return
+        const { agents } = await platformApi.listAgents(workspaceId)
+        setAgents(agents)
+      }
       setError(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load agents.')
     }
-  }, [workspaceId])
+  }, [workspaceId, allWorkspaces])
+
+  // Reset the skeleton synchronously (during render) whenever the query
+  // changes, then fetch inside the effect below so setState there always
+  // lands after an await — see recipe in the fix for react-hooks/set-state-in-effect.
+  const queryKey = `${workspaceId ?? ''}:${allWorkspaces}`
+  const [loadedKey, setLoadedKey] = useState(queryKey)
+  if (loadedKey !== queryKey) {
+    setLoadedKey(queryKey)
+    setAgents(null)
+  }
 
   useEffect(() => {
-    setAgents(null)
-    load()
-  }, [load])
+    let active = true
+    ;(async () => {
+      try {
+        if (allWorkspaces) {
+          const { agents } = await platformApi.listAllAgents()
+          if (!active) return
+          setAgents(agents)
+        } else {
+          if (!workspaceId) return
+          const { agents } = await platformApi.listAgents(workspaceId)
+          if (!active) return
+          setAgents(agents)
+        }
+        if (active) setError(null)
+      } catch (err) {
+        if (active) setError(err instanceof Error ? err.message : 'Unable to load agents.')
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [workspaceId, allWorkspaces])
 
   function openCreate() {
-    setForm({ name: '', model: 'claude-sonnet-4-6', systemPrompt: '' })
+    setForm({ name: '', model: 'claude-sonnet-5', systemPrompt: '' })
     setFormError(null)
     setCreateOpen(true)
   }
@@ -167,6 +226,15 @@ export default function AgentsPage() {
     form.model.trim().length >= 1 &&
     form.systemPrompt.trim().length >= 10
 
+  const noWorkspace = workspaces !== null && workspaces.length === 0
+  const deleting = deleteTarget !== null && pending === deleteTarget.id
+
+  // Curated catalog, but always keep the current value selectable so a legacy
+  // model that's no longer in the catalog stays visible and doesn't reset.
+  const catalog = models ?? []
+  const modelOptions =
+    form.model && !catalog.includes(form.model) ? [form.model, ...catalog] : catalog
+
   return (
     <Reveal className="space-y-6">
       <div data-reveal className="flex flex-wrap items-end justify-between gap-4">
@@ -176,24 +244,43 @@ export default function AgentsPage() {
             The AI agents available in each workspace — edit their prompts or add your own
           </p>
         </div>
-        <div className="flex gap-2">
-          <Select value={workspaceId} onValueChange={setWorkspaceId}>
-            <SelectTrigger className="w-48">
-              <SelectValue placeholder="Workspace" />
-            </SelectTrigger>
-            <SelectContent>
-              {(workspaces ?? []).map((ws) => (
-                <SelectItem key={ws.id} value={ws.id}>
-                  {ws.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Button onClick={openCreate} disabled={!workspaceId}>
-            <PlusIcon />
-            Custom agent
-          </Button>
-        </div>
+        {!noWorkspace && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              value={allWorkspaces ? ALL_WORKSPACES : workspaceId}
+              onValueChange={(value) => {
+                if (value === ALL_WORKSPACES) {
+                  setAllWorkspaces(true)
+                } else {
+                  setAllWorkspaces(false)
+                  setWorkspaceId(value)
+                }
+              }}
+            >
+              <SelectTrigger className="w-48" aria-label="Workspace">
+                <SelectValue placeholder="Workspace" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={ALL_WORKSPACES}>All workspaces</SelectItem>
+                {(workspaces ?? []).map((ws) => (
+                  <SelectItem key={ws.id} value={ws.id}>
+                    {ws.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {allWorkspaces ? (
+              <p className="text-muted-foreground text-xs">
+                Pick a single workspace to add or edit agents.
+              </p>
+            ) : (
+              <Button onClick={openCreate} disabled={!workspaceId}>
+                <PlusIcon />
+                Custom agent
+              </Button>
+            )}
+          </div>
+        )}
       </div>
 
       {error && (
@@ -205,25 +292,55 @@ export default function AgentsPage() {
 
       <Card data-reveal>
         <CardContent>
-          {agents === null ? (
+          {noWorkspace ? (
+            <EmptyCta
+              size="card"
+              className="min-h-64"
+              icon={CubeIcon}
+              title="No workspaces yet"
+              body="Create a workspace to add and manage your AI agents."
+              action={
+                <Button asChild>
+                  <Link href="/dashboard/workspaces">
+                    <PlusIcon />
+                    Create a workspace
+                  </Link>
+                </Button>
+              }
+            />
+          ) : agents === null ? (
             <div className="space-y-3">
               {[0, 1, 2, 3].map((i) => (
                 <Skeleton key={i} className="h-12 w-full" />
               ))}
             </div>
           ) : agents.length === 0 ? (
-            <div className="flex min-h-64 flex-col items-center justify-center gap-1 text-center">
-              <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-2xl">
-                <RobotIcon className="size-6" />
-              </div>
-              <p className="text-muted-foreground mt-3 text-sm">No agents in this workspace.</p>
-            </div>
+            <EmptyCta
+              size="card"
+              className="min-h-64"
+              icon={RobotIcon}
+              title="No agents yet"
+              body={
+                allWorkspaces
+                  ? 'No agents in any workspace yet. Pick a single workspace to add one.'
+                  : 'Add a custom agent to this workspace to give it a role and system prompt.'
+              }
+              action={
+                allWorkspaces ? undefined : (
+                  <Button onClick={openCreate}>
+                    <PlusIcon />
+                    Custom agent
+                  </Button>
+                )
+              }
+            />
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>Name</TableHead>
                   <TableHead>Type</TableHead>
+                  {allWorkspaces && <TableHead>Workspace</TableHead>}
                   <TableHead>Model</TableHead>
                   <TableHead>Created</TableHead>
                   <TableHead className="text-right">Actions</TableHead>
@@ -246,9 +363,23 @@ export default function AgentsPage() {
                     </TableCell>
                     <TableCell>
                       <Badge className={cn('border-0 font-medium', TYPE_STYLE[agent.type])}>
-                        {agent.type.toLowerCase()}
+                        {TYPE_LABEL[agent.type] ?? agent.type}
                       </Badge>
                     </TableCell>
+                    {allWorkspaces && (
+                      <TableCell>
+                        {agent.workspaceName ? (
+                          <Link
+                            href={`/dashboard/workspaces/${agent.workspaceId}`}
+                            className="hover:underline"
+                          >
+                            {agent.workspaceName}
+                          </Link>
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </TableCell>
+                    )}
                     <TableCell className="font-mono text-xs">{agent.model}</TableCell>
                     <TableCell className="text-muted-foreground">
                       {formatRelative(agent.createdAt)}
@@ -267,7 +398,7 @@ export default function AgentsPage() {
                           variant="ghost"
                           size="icon-sm"
                           aria-label="Edit"
-                          disabled={pending !== null}
+                          disabled={pending !== null || allWorkspaces}
                           onClick={() => openEdit(agent)}
                         >
                           <PencilSimpleIcon />
@@ -278,7 +409,7 @@ export default function AgentsPage() {
                             size="icon-sm"
                             aria-label="Delete"
                             className="text-destructive hover:text-destructive"
-                            disabled={pending !== null}
+                            disabled={pending !== null || allWorkspaces}
                             onClick={() => setDeleteTarget(agent)}
                           >
                             <TrashIcon />
@@ -302,7 +433,7 @@ export default function AgentsPage() {
               {viewing?.name}
               {viewing && (
                 <Badge className={cn('border-0', TYPE_STYLE[viewing.type])}>
-                  {viewing.type.toLowerCase()}
+                  {TYPE_LABEL[viewing.type] ?? viewing.type}
                 </Badge>
               )}
             </DialogTitle>
@@ -318,7 +449,7 @@ export default function AgentsPage() {
             <Button variant="ghost" onClick={() => setViewing(null)}>
               Close
             </Button>
-            {viewing && (
+            {viewing && !allWorkspaces && (
               <Button
                 onClick={() => {
                   const a = viewing
@@ -361,7 +492,7 @@ export default function AgentsPage() {
                   <AlertDescription>{formError}</AlertDescription>
                 </Alert>
               )}
-              <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="ag-name">Name</Label>
                   <Input
@@ -374,16 +505,44 @@ export default function AgentsPage() {
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="ag-model">Model</Label>
-                  <Input
-                    id="ag-model"
+                  <Select
                     value={form.model}
-                    onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
-                    required
-                  />
+                    onValueChange={(value) => setForm((f) => ({ ...f, model: value }))}
+                  >
+                    <SelectTrigger id="ag-model" className="w-full font-mono text-xs">
+                      <SelectValue placeholder="Select a model" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {modelOptions.map((model) => (
+                        <SelectItem key={model} value={model} className="font-mono text-xs">
+                          {model}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
               </div>
               <div className="space-y-2">
-                <Label htmlFor="ag-prompt">System prompt</Label>
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor="ag-prompt">System prompt</Label>
+                  {/* Only for template-backed agents whose prompt has been edited —
+                      restores the seeded default; never auto-overwrites. */}
+                  {editing &&
+                    editing.defaultSystemPrompt &&
+                    form.systemPrompt.trim() !== editing.defaultSystemPrompt.trim() && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        onClick={() =>
+                          setForm((f) => ({ ...f, systemPrompt: editing.defaultSystemPrompt }))
+                        }
+                      >
+                        <ArrowClockwiseIcon />
+                        Reset to default
+                      </Button>
+                    )}
+                </div>
                 <Textarea
                   id="ag-prompt"
                   rows={10}
@@ -394,7 +553,7 @@ export default function AgentsPage() {
                   className="font-mono text-xs"
                 />
                 <p className="text-muted-foreground text-xs">
-                  Arken automatically prepends the platform context, the agent's role, and its
+                  Arken automatically prepends the platform context, the agent&apos;s role, and its
                   live tool list — write only the role-specific instructions here.
                 </p>
               </div>
@@ -420,7 +579,12 @@ export default function AgentsPage() {
       </Dialog>
 
       {/* Delete */}
-      <AlertDialog open={deleteTarget !== null} onOpenChange={(o) => !o && setDeleteTarget(null)}>
+      <AlertDialog
+        open={deleteTarget !== null}
+        onOpenChange={(o) => {
+          if (!o && !deleting) setDeleteTarget(null)
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete “{deleteTarget?.name}”?</AlertDialogTitle>
@@ -430,16 +594,29 @@ export default function AgentsPage() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              onClick={handleDelete}
-              className="bg-destructive text-white hover:bg-destructive/90"
+              disabled={deleting}
+              onClick={(e) => {
+                e.preventDefault()
+                handleDelete()
+              }}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
+              {deleting && <CircleNotchIcon className="animate-spin" />}
               Delete
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
     </Reveal>
+  )
+}
+
+export default function AgentsPage() {
+  return (
+    <Suspense>
+      <AgentsPageInner />
+    </Suspense>
   )
 }

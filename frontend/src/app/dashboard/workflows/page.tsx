@@ -1,12 +1,16 @@
 'use client'
 
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { Suspense, useCallback, useEffect, useState, type FormEvent } from 'react'
+import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import {
+  ArrowClockwiseIcon,
   ArrowDownIcon,
   ArrowUpIcon,
   CircleNotchIcon,
+  CubeIcon,
   FlowArrowIcon,
+  PencilSimpleIcon,
   PlayIcon,
   PlusIcon,
   TrashIcon,
@@ -14,6 +18,16 @@ import {
   XIcon,
 } from '@phosphor-icons/react'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
@@ -52,21 +66,25 @@ import {
   type WorkflowExecution,
   type Workspace,
 } from '@/lib/platform-api'
+import { useWorkspaceSelection } from '@/lib/use-workspace-selection'
 
 const AGENT_TYPES = ['PLANNER', 'DEVELOPER', 'QA', 'REVIEWER', 'MARKETING'] as const
 
 interface DraftStep {
   agentType: (typeof AGENT_TYPES)[number]
   inputTemplate: string
+  /** Preserved through edits (no UI control yet); new steps default false. */
+  requiresApproval?: boolean
 }
 
-export default function WorkflowsPage() {
+function WorkflowsPageInner() {
   const router = useRouter()
   const [workspaces, setWorkspaces] = useState<Workspace[] | null>(null)
-  const [workspaceId, setWorkspaceId] = useState('')
+  const [workspaceId, setWorkspaceId] = useWorkspaceSelection(workspaces)
   const [workflows, setWorkflows] = useState<Workflow[] | null>(null)
   const [executions, setExecutions] = useState<WorkflowExecution[] | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
 
   const [createOpen, setCreateOpen] = useState(false)
   const [name, setName] = useState('')
@@ -76,18 +94,20 @@ export default function WorkflowsPage() {
   ])
   const [creating, setCreating] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
+  // null → create mode; a workflow id → editing that workflow.
+  const [editId, setEditId] = useState<string | null>(null)
 
   const [runTarget, setRunTarget] = useState<Workflow | null>(null)
   const [runInput, setRunInput] = useState('')
   const [launching, setLaunching] = useState(false)
+  const [runError, setRunError] = useState<string | null>(null)
+
+  const [deleteTarget, setDeleteTarget] = useState<Workflow | null>(null)
 
   useEffect(() => {
     platformApi
       .listWorkspaces()
-      .then(({ workspaces }) => {
-        setWorkspaces(workspaces)
-        if (workspaces.length > 0) setWorkspaceId((prev) => prev || workspaces[0].id)
-      })
+      .then(({ workspaces }) => setWorkspaces(workspaces))
       .catch((err) =>
         setError(err instanceof Error ? err.message : 'Unable to load workspaces.'),
       )
@@ -108,11 +128,37 @@ export default function WorkflowsPage() {
     }
   }, [workspaceId])
 
-  useEffect(() => {
+  // Reset the skeleton at render time when the workspace changes (load is
+  // reused elsewhere — refresh button, polling, post-mutation reloads — so it
+  // stays as-is above; this effect duplicates the initial fetch on change).
+  const workspaceKey = workspaceId ?? ''
+  const [loadedWorkspaceKey, setLoadedWorkspaceKey] = useState(workspaceKey)
+  if (loadedWorkspaceKey !== workspaceKey) {
+    setLoadedWorkspaceKey(workspaceKey)
     setWorkflows(null)
     setExecutions(null)
-    load()
-  }, [load])
+  }
+
+  useEffect(() => {
+    if (!workspaceId) return
+    let active = true
+    Promise.all([
+      phase2Api.listWorkflows(workspaceId),
+      phase2Api.listExecutions({ workspaceId, limit: 10 }),
+    ])
+      .then(([wf, ex]) => {
+        if (!active) return
+        setWorkflows(wf.workflows)
+        setExecutions(ex.executions)
+        setError(null)
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Unable to load workflows.')
+      })
+    return () => {
+      active = false
+    }
+  }, [workspaceId])
 
   // Refresh while an execution is active.
   useEffect(() => {
@@ -132,27 +178,59 @@ export default function WorkflowsPage() {
     })
   }
 
-  async function handleCreate(e: FormEvent) {
+  function openCreate() {
+    setEditId(null)
+    setName('')
+    setDescription('')
+    setSteps([{ agentType: 'DEVELOPER', inputTemplate: '{{input}}' }])
+    setCreateError(null)
+    setCreateOpen(true)
+  }
+
+  function openEditWorkflow(wf: Workflow) {
+    setEditId(wf.id)
+    setName(wf.name)
+    setDescription(wf.description ?? '')
+    setSteps(
+      wf.steps
+        .slice()
+        .sort((a, b) => a.order - b.order)
+        .map((s) => ({
+          agentType: s.agentType as DraftStep['agentType'],
+          inputTemplate: s.inputTemplate,
+          requiresApproval: s.requiresApproval,
+        })),
+    )
+    setCreateError(null)
+    setCreateOpen(true)
+  }
+
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault()
     setCreateError(null)
     setCreating(true)
+    const payload = {
+      name: name.trim(),
+      description: description.trim() || undefined,
+      steps: steps.map((s, i) => ({
+        order: i + 1,
+        agentType: s.agentType,
+        inputTemplate: s.inputTemplate,
+        requiresApproval: s.requiresApproval,
+      })),
+    }
     try {
-      await phase2Api.createWorkflow(workspaceId, {
-        name: name.trim(),
-        description: description.trim() || undefined,
-        steps: steps.map((s, i) => ({
-          order: i + 1,
-          agentType: s.agentType,
-          inputTemplate: s.inputTemplate,
-        })),
-      })
+      if (editId) {
+        await phase2Api.updateWorkflow(editId, payload)
+      } else {
+        await phase2Api.createWorkflow(workspaceId, payload)
+      }
       setCreateOpen(false)
-      setName('')
-      setDescription('')
-      setSteps([{ agentType: 'DEVELOPER', inputTemplate: '{{input}}' }])
       await load()
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : 'Unable to create workflow.')
+      setCreateError(
+        err instanceof Error ? err.message : `Unable to ${editId ? 'update' : 'create'} workflow.`,
+      )
     } finally {
       setCreating(false)
     }
@@ -161,6 +239,7 @@ export default function WorkflowsPage() {
   async function handleRun(e: FormEvent) {
     e.preventDefault()
     if (!runTarget) return
+    setRunError(null)
     setLaunching(true)
     try {
       const { executionId } = await phase2Api.createExecution(runTarget.id, runInput.trim())
@@ -168,21 +247,25 @@ export default function WorkflowsPage() {
       setRunInput('')
       router.push(`/dashboard/workflows/executions/${executionId}`)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to start execution.')
-      setRunTarget(null)
+      // Keep the dialog open so the typed input isn't lost.
+      setRunError(err instanceof Error ? err.message : 'Unable to start execution.')
     } finally {
       setLaunching(false)
     }
   }
 
-  async function handleDelete(workflow: Workflow) {
+  async function handleDelete() {
+    if (!deleteTarget) return
     try {
-      await phase2Api.deleteWorkflow(workflow.id)
+      await phase2Api.deleteWorkflow(deleteTarget.id)
+      setDeleteTarget(null)
       await load()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete workflow.')
     }
   }
+
+  const noWorkspace = workspaces !== null && workspaces.length === 0
 
   return (
     <Reveal className="space-y-6">
@@ -193,7 +276,7 @@ export default function WorkflowsPage() {
             Sequential multi-agent pipelines — each step feeds the next
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Select value={workspaceId} onValueChange={setWorkspaceId}>
             <SelectTrigger className="w-48">
               <SelectValue placeholder="Workspace" />
@@ -206,7 +289,20 @@ export default function WorkflowsPage() {
               ))}
             </SelectContent>
           </Select>
-          <Button onClick={() => setCreateOpen(true)} disabled={!workspaceId}>
+          <Button
+            variant="outline"
+            size="icon"
+            aria-label="Refresh"
+            disabled={refreshing || !workspaceId}
+            onClick={async () => {
+              setRefreshing(true)
+              await load()
+              setRefreshing(false)
+            }}
+          >
+            {refreshing ? <CircleNotchIcon className="animate-spin" /> : <ArrowClockwiseIcon />}
+          </Button>
+          <Button onClick={openCreate} disabled={!workspaceId}>
             <PlusIcon />
             Create workflow
           </Button>
@@ -222,19 +318,45 @@ export default function WorkflowsPage() {
 
       <Card data-reveal>
         <CardHeader>
-          <CardTitle className="text-base">Workflows</CardTitle>
+          <CardTitle className="text-base">Definitions</CardTitle>
         </CardHeader>
         <CardContent>
-          {workflows === null ? (
+          {noWorkspace ? (
+            <div className="flex min-h-40 flex-col items-center justify-center gap-1 text-center">
+              <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-2xl">
+                <CubeIcon className="size-6" />
+              </div>
+              <h2 className="mt-4 text-lg font-semibold">No workspaces yet</h2>
+              <p className="text-muted-foreground mt-1 max-w-sm text-sm">
+                Create a workspace to build and run multi-agent workflows.
+              </p>
+              <Button className="mt-4" asChild>
+                <Link href="/dashboard/workspaces">
+                  <PlusIcon />
+                  Create a workspace
+                </Link>
+              </Button>
+            </div>
+          ) : workflows === null ? (
             <Skeleton className="h-24 w-full" />
           ) : workflows.length === 0 ? (
             <div className="flex min-h-40 flex-col items-center justify-center gap-1 text-center">
               <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-2xl">
                 <FlowArrowIcon className="size-6" />
               </div>
-              <p className="text-muted-foreground mt-3 text-sm">
-                No workflows in this workspace.
+              <h2 className="mt-4 text-lg font-semibold">No workflows yet</h2>
+              <p className="text-muted-foreground mt-1 max-w-sm text-sm">
+                Create a workflow to chain agents into a sequential pipeline — each step feeds
+                the next.
               </p>
+              <Button
+                className="mt-4"
+                onClick={openCreate}
+                disabled={!workspaceId}
+              >
+                <PlusIcon />
+                Create workflow
+              </Button>
             </div>
           ) : (
             <Table>
@@ -287,9 +409,17 @@ export default function WorkflowsPage() {
                         <Button
                           variant="ghost"
                           size="icon-sm"
+                          aria-label="Edit"
+                          onClick={() => openEditWorkflow(wf)}
+                        >
+                          <PencilSimpleIcon />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
                           aria-label="Delete"
                           className="text-destructive hover:text-destructive"
-                          onClick={() => handleDelete(wf)}
+                          onClick={() => setDeleteTarget(wf)}
                         >
                           <TrashIcon />
                         </Button>
@@ -308,7 +438,11 @@ export default function WorkflowsPage() {
           <CardTitle className="text-base">Recent executions</CardTitle>
         </CardHeader>
         <CardContent>
-          {executions === null ? (
+          {noWorkspace ? (
+            <p className="text-muted-foreground py-8 text-center text-sm">
+              Executions appear here once you create a workspace and run a workflow.
+            </p>
+          ) : executions === null ? (
             <Skeleton className="h-24 w-full" />
           ) : executions.length === 0 ? (
             <p className="text-muted-foreground py-8 text-center text-sm">
@@ -326,27 +460,44 @@ export default function WorkflowsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {executions.map((exec) => (
+                {executions.map((exec) => {
+                  const stepCount = workflows?.find((w) => w.id === exec.workflowId)?.steps
+                    .length
+                  const step = exec.currentStepOrder ?? exec.failedStepOrder
+                  return (
                   <TableRow
                     key={exec.id}
                     className="cursor-pointer"
                     onClick={() => router.push(`/dashboard/workflows/executions/${exec.id}`)}
                   >
-                    <TableCell className="font-medium">{exec.workflowName}</TableCell>
+                    <TableCell>
+                      <Link
+                        href={`/dashboard/workflows/executions/${exec.id}`}
+                        className="font-medium hover:underline"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {exec.workflowName}
+                      </Link>
+                    </TableCell>
                     <TableCell>
                       <StatusBadge status={exec.status} />
                     </TableCell>
                     <TableCell className="text-muted-foreground">
-                      {exec.currentStepOrder ?? (exec.failedStepOrder ?? '—')}
+                      {step === null || step === undefined
+                        ? '—'
+                        : stepCount
+                          ? `${step} / ${stepCount}`
+                          : step}
                     </TableCell>
-                    <TableCell className="tabular-nums">
+                    <TableCell className="font-mono tabular-nums">
                       {formatCost(exec.totalCostUsd)}
                     </TableCell>
                     <TableCell className="text-muted-foreground">
                       {formatRelative(exec.createdAt)}
                     </TableCell>
                   </TableRow>
-                ))}
+                  )
+                })}
               </TableBody>
             </Table>
           )}
@@ -356,9 +507,9 @@ export default function WorkflowsPage() {
       {/* Create dialog with step builder */}
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
-          <form onSubmit={handleCreate}>
+          <form onSubmit={handleSubmit}>
             <DialogHeader>
-              <DialogTitle>Create workflow</DialogTitle>
+              <DialogTitle>{editId ? 'Edit workflow' : 'Create workflow'}</DialogTitle>
               <DialogDescription>
                 Steps run in order. Templates support {'{{input}}'} and{' '}
                 {'{{previous.output}}'}.
@@ -371,7 +522,7 @@ export default function WorkflowsPage() {
                   <AlertDescription>{createError}</AlertDescription>
                 </Alert>
               )}
-              <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="wf-name">Name</Label>
                   <Input
@@ -498,7 +649,7 @@ export default function WorkflowsPage() {
               </Button>
               <Button type="submit" disabled={creating || name.trim().length < 2}>
                 {creating && <CircleNotchIcon className="animate-spin" />}
-                Create
+                {editId ? 'Save changes' : 'Create'}
               </Button>
             </DialogFooter>
           </form>
@@ -506,7 +657,15 @@ export default function WorkflowsPage() {
       </Dialog>
 
       {/* Run dialog */}
-      <Dialog open={runTarget !== null} onOpenChange={(o) => !o && setRunTarget(null)}>
+      <Dialog
+        open={runTarget !== null}
+        onOpenChange={(o) => {
+          if (!o) {
+            setRunTarget(null)
+            setRunError(null)
+          }
+        }}
+      >
         <DialogContent>
           <form onSubmit={handleRun}>
             <DialogHeader>
@@ -516,6 +675,12 @@ export default function WorkflowsPage() {
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-2 py-4">
+              {runError && (
+                <Alert variant="destructive">
+                  <WarningCircleIcon />
+                  <AlertDescription>{runError}</AlertDescription>
+                </Alert>
+              )}
               <Label htmlFor="run-input">Input</Label>
               <Textarea
                 id="run-input"
@@ -544,6 +709,36 @@ export default function WorkflowsPage() {
           </form>
         </DialogContent>
       </Dialog>
+
+      {/* Delete confirmation */}
+      <AlertDialog open={deleteTarget !== null} onOpenChange={(o) => !o && setDeleteTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete “{deleteTarget?.name}”?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This permanently deletes the workflow and its step definitions. This cannot
+              be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleDelete}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Reveal>
+  )
+}
+
+export default function WorkflowsPage() {
+  return (
+    <Suspense>
+      <WorkflowsPageInner />
+    </Suspense>
   )
 }

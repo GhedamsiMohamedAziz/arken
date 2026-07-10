@@ -6,6 +6,8 @@ import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AppSidebar } from '@/components/app-sidebar'
 import { SiteHeader } from '@/components/site-header'
+import { CommandPalette } from '@/components/command-palette'
+import { VerifyEmailBanner } from '@/components/verify-email-banner'
 import { useAuth } from '@/lib/auth'
 
 export default function DashboardLayout({ children }: { children: ReactNode }) {
@@ -33,9 +35,13 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
   return (
     <SidebarProvider>
       <AppSidebar />
+      <CommandPalette />
       <SidebarInset>
         <SiteHeader />
-        <div className="flex flex-1 flex-col p-4 md:p-6">{children}</div>
+        <div className="flex flex-1 flex-col p-4 md:p-6">
+          <VerifyEmailBanner />
+          {children}
+        </div>
       </SidebarInset>
     </SidebarProvider>
   )

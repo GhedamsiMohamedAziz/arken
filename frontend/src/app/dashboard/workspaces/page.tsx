@@ -44,6 +44,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { EmptyCta } from '@/components/empty-cta'
 import { Reveal } from '@/components/reveal'
 import { StatusBadge, formatRelative } from '@/components/status-badge'
 import { platformApi, type Workspace } from '@/lib/platform-api'
@@ -70,8 +71,21 @@ export default function WorkspacesPage() {
   }, [])
 
   useEffect(() => {
-    load()
-  }, [load])
+    let active = true
+    platformApi
+      .listWorkspaces()
+      .then((res) => {
+        if (!active) return
+        setWorkspaces(res.workspaces)
+        setError(null)
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Unable to load workspaces.')
+      })
+    return () => {
+      active = false
+    }
+  }, [])
 
   // Poll every 3 s while any workspace is CREATING (10 s otherwise).
   useEffect(() => {
@@ -133,7 +147,7 @@ export default function WorkspacesPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Workspaces</h1>
           <p className="text-muted-foreground mt-1 text-sm">
-            Isolated containers where your agents run
+            Isolated, secure environments where your agents run
           </p>
         </div>
         <Button onClick={() => setCreateOpen(true)}>
@@ -158,25 +172,26 @@ export default function WorkspacesPage() {
               ))}
             </div>
           ) : workspaces.length === 0 ? (
-            <div className="flex min-h-72 flex-col items-center justify-center gap-1 text-center">
-              <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-2xl">
-                <CubeIcon className="size-6" />
-              </div>
-              <h2 className="mt-4 text-lg font-semibold">No workspaces yet</h2>
-              <p className="text-muted-foreground max-w-xs text-sm">
-                Create your first workspace to run AI agents in an isolated container.
-              </p>
-              <Button className="mt-4" onClick={() => setCreateOpen(true)}>
-                <PlusIcon />
-                Create workspace
-              </Button>
-            </div>
+            <EmptyCta
+              size="card"
+              icon={CubeIcon}
+              title="No workspaces yet"
+              body="Create your first workspace to run AI agents in a secure, isolated environment."
+              action={
+                <Button onClick={() => setCreateOpen(true)}>
+                  <PlusIcon />
+                  Create workspace
+                </Button>
+              }
+            />
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>Name</TableHead>
                   <TableHead>Status</TableHead>
+                  <TableHead className="text-right">Agents</TableHead>
+                  <TableHead className="text-right">Active runs</TableHead>
                   <TableHead>Last active</TableHead>
                   <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
@@ -200,6 +215,12 @@ export default function WorkspacesPage() {
                     <TableCell>
                       <StatusBadge status={ws.status} />
                     </TableCell>
+                    <TableCell className="text-right font-mono tabular-nums">
+                      {ws.agentCount ?? '—'}
+                    </TableCell>
+                    <TableCell className="text-right font-mono tabular-nums">
+                      {ws.activeRuns ?? '—'}
+                    </TableCell>
                     <TableCell className="text-muted-foreground">
                       {formatRelative(ws.lastActiveAt)}
                     </TableCell>
@@ -208,9 +229,9 @@ export default function WorkspacesPage() {
                         {ws.status === 'STOPPED' && (
                           <Button
                             variant="ghost"
-                            size="icon-sm"
+                            size="icon"
                             aria-label="Start"
-                            disabled={pendingAction !== null}
+                            disabled={pendingAction?.endsWith(ws.id) ?? false}
                             onClick={() => act(ws.id, 'start')}
                           >
                             {pendingAction === `start:${ws.id}` ? (
@@ -223,9 +244,9 @@ export default function WorkspacesPage() {
                         {ws.status === 'RUNNING' && (
                           <Button
                             variant="ghost"
-                            size="icon-sm"
+                            size="icon"
                             aria-label="Stop"
-                            disabled={pendingAction !== null}
+                            disabled={pendingAction?.endsWith(ws.id) ?? false}
                             onClick={() => act(ws.id, 'stop')}
                           >
                             {pendingAction === `stop:${ws.id}` ? (
@@ -235,17 +256,17 @@ export default function WorkspacesPage() {
                             )}
                           </Button>
                         )}
-                        <Button variant="ghost" size="icon-sm" aria-label="Open" asChild>
+                        <Button variant="ghost" size="icon" aria-label="Open" asChild>
                           <Link href={`/dashboard/workspaces/${ws.id}`}>
                             <ArrowSquareOutIcon />
                           </Link>
                         </Button>
                         <Button
                           variant="ghost"
-                          size="icon-sm"
+                          size="icon"
                           aria-label="Delete"
                           className="text-destructive hover:text-destructive"
-                          disabled={pendingAction !== null}
+                          disabled={pendingAction?.endsWith(ws.id) ?? false}
                           onClick={() => setDeleteTarget(ws)}
                         >
                           <TrashIcon />
@@ -267,7 +288,7 @@ export default function WorkspacesPage() {
             <DialogHeader>
               <DialogTitle>Create workspace</DialogTitle>
               <DialogDescription>
-                Provisions an isolated container with the three agent templates
+                Provisions an isolated workspace with the three agent templates
                 (Developer, QA, Marketing) ready to run.
               </DialogDescription>
             </DialogHeader>
@@ -314,8 +335,8 @@ export default function WorkspacesPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete “{deleteTarget?.name}”?</AlertDialogTitle>
             <AlertDialogDescription>
-              This permanently removes the workspace&apos;s container and its volume,
-              including every file in /workspace. This cannot be undone.
+              This permanently deletes the workspace and everything in it. This cannot
+              be undone.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

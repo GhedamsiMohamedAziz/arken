@@ -1,7 +1,7 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
-import { useSearchParams } from 'next/navigation'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import {
   ArrowRightIcon,
   ArrowSquareOutIcon,
@@ -77,6 +77,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { EmptyCta } from '@/components/empty-cta'
 import { Reveal } from '@/components/reveal'
 import {
   activepiecesProvisionApi,
@@ -92,13 +93,14 @@ import {
   type Workspace,
 } from '@/lib/platform-api'
 import { mcpDiscoveryApi, type McpServerWithDiscovery } from '@/lib/mcp-discovery-api'
+import { useWorkspaceSelection } from '@/lib/use-workspace-selection'
 import { cn } from '@/lib/utils'
 
 const TYPE_META: Record<MCPServerType, { icon: typeof GlobeIcon; hint: string }> = {
-  FILESYSTEM: { icon: FolderIcon, hint: 'Local — read/write files, jailed to /workspace' },
-  GITHUB: { icon: GithubLogoIcon, hint: 'Remote — OAuth required, executed host-side' },
-  SLACK: { icon: SlackLogoIcon, hint: 'Remote — OAuth required, executed host-side' },
-  GOOGLE: { icon: GoogleLogoIcon, hint: 'Google Calendar — OAuth required, executed host-side' },
+  FILESYSTEM: { icon: FolderIcon, hint: 'Local — read/write files, sandboxed to your workspace files' },
+  GITHUB: { icon: GithubLogoIcon, hint: 'Remote — OAuth required, runs securely on Arken' },
+  SLACK: { icon: SlackLogoIcon, hint: 'Remote — OAuth required, runs securely on Arken' },
+  GOOGLE: { icon: GoogleLogoIcon, hint: 'Google Calendar — OAuth required, runs securely on Arken' },
   HTTP: { icon: GlobeIcon, hint: 'Remote — JSON requests against a base URL' },
   BROWSER: { icon: GlobeIcon, hint: 'Remote — fetches web pages as text' },
 }
@@ -134,9 +136,9 @@ const STATUS_STYLE: Record<string, string> = {
   LOCAL: 'bg-sky-500/10 text-sky-700 dark:text-sky-400',
   CONNECTED: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
   PENDING_AUTH: 'bg-amber-500/10 text-amber-700 dark:text-amber-400',
-  DISCONNECTED: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400',
+  DISCONNECTED: 'bg-muted text-muted-foreground',
   ERROR: 'bg-red-500/10 text-red-700 dark:text-red-400',
-  REVOKED: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400',
+  REVOKED: 'bg-muted text-muted-foreground',
 }
 
 // Colored tile behind each provider's logo in the card header.
@@ -160,11 +162,30 @@ function formatRelative(iso: string): string {
   return diffMs >= 0 ? `in ${value}` : `${value} ago`
 }
 
-export default function McpPage() {
+// Display-only label for a tool id: "ap_build_flow" → "Build flow".
+// Ids stay raw everywhere else (keys, lookups, API calls).
+function humanizeToolName(id: string): string {
+  const label = id.replace(/^ap_/, '').replaceAll('_', ' ')
+  return label.charAt(0).toUpperCase() + label.slice(1)
+}
+
+// Display-level "connected": OAuth providers need a live OAuth connection;
+// local/HTTP engine servers (no OAuth flow) count as connected once enabled,
+// so the summary agrees with the engine card's "Running" state above it.
+function isDisplayConnected(server: MCPServer): boolean {
+  return (
+    server.connection.status === 'CONNECTED' ||
+    (server.enabled && CANONICAL_NAME[server.type] === undefined)
+  )
+}
+
+function McpPageInner() {
   const searchParams = useSearchParams()
+  const router = useRouter()
+  const pathname = usePathname()
   const [tab, setTab] = useState('servers')
   const [workspaces, setWorkspaces] = useState<Workspace[] | null>(null)
-  const [workspaceId, setWorkspaceId] = useState('')
+  const [workspaceId, setWorkspaceId] = useWorkspaceSelection(workspaces)
   const [servers, setServers] = useState<MCPServer[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -190,7 +211,7 @@ export default function McpPage() {
 
   // Add-Activepieces dialog
   const [apOpen, setApOpen] = useState(false)
-  const [apBaseUrl, setApBaseUrl] = useState('http://localhost:8091')
+  const [apBaseUrl, setApBaseUrl] = useState('')
   const [apToken, setApToken] = useState('')
   const [apProjectId, setApProjectId] = useState('')
   const [apFilter, setApFilter] = useState('')
@@ -213,21 +234,33 @@ export default function McpPage() {
     }
   }
 
-  // OAuth redirect feedback (?connected= / ?error=)
+  // OAuth redirect feedback (?connected= / ?error=) — consume once, then clear
+  // the params so a refresh doesn't resurrect the notice.
   useEffect(() => {
     const connected = searchParams.get('connected')
     const err = searchParams.get('error')
-    if (connected) setNotice(`“${connected}” connected via OAuth.`)
+    if (connected) {
+      // One-shot consumption of the OAuth redirect param — must run as an
+      // effect since it also strips the param from the URL below.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setNotice(`“${connected}” connected via OAuth.`)
+    }
     if (err) setError(err)
+    if (connected || err) {
+      // Strip only the one-shot feedback params — keep e.g. ?workspace intact.
+      const params = new URLSearchParams(searchParams.toString())
+      params.delete('connected')
+      params.delete('error')
+      const qs = params.toString()
+      router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams])
 
   useEffect(() => {
     platformApi
       .listWorkspaces()
-      .then(({ workspaces }) => {
-        setWorkspaces(workspaces)
-        if (workspaces.length > 0) setWorkspaceId((prev) => prev || workspaces[0].id)
-      })
+      .then(({ workspaces }) => setWorkspaces(workspaces))
       .catch((err) =>
         setError(err instanceof Error ? err.message : 'Unable to load workspaces.'),
       )
@@ -239,14 +272,36 @@ export default function McpPage() {
       const { servers } = await phase2Api.listMcpServers(workspaceId)
       setServers(servers)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load MCP servers.')
+      setError(err instanceof Error ? err.message : 'Unable to load tool servers.')
     }
   }, [workspaceId])
 
-  useEffect(() => {
+  // Reset the skeleton at render time when the workspace changes (load is
+  // reused elsewhere — refresh, mutations, polling — so it stays as-is above;
+  // this effect duplicates the initial fetch for the workspace-change case).
+  const workspaceKey = workspaceId ?? ''
+  const [loadedWorkspaceKey, setLoadedWorkspaceKey] = useState(workspaceKey)
+  if (loadedWorkspaceKey !== workspaceKey) {
+    setLoadedWorkspaceKey(workspaceKey)
     setServers(null)
-    load()
-  }, [load])
+  }
+
+  useEffect(() => {
+    if (!workspaceId) return
+    let active = true
+    phase2Api
+      .listMcpServers(workspaceId)
+      .then(({ servers }) => {
+        if (!active) return
+        setServers(servers)
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Unable to load tool servers.')
+      })
+    return () => {
+      active = false
+    }
+  }, [workspaceId])
 
   // Poll while an OAuth connect is pending (the user is on the provider tab).
   useEffect(() => {
@@ -335,7 +390,7 @@ export default function McpPage() {
       setApOpen(false)
       setApToken('')
       setApProjectId('')
-      setNotice(`Activepieces connected — discovered ${tools.length} tool${tools.length === 1 ? '' : 's'}.`)
+      setNotice(`Automation engine connected — discovered ${tools.length} tool${tools.length === 1 ? '' : 's'}.`)
       await load()
     } catch (err) {
       setApError(err instanceof Error ? err.message : 'Unable to connect Activepieces.')
@@ -386,13 +441,13 @@ export default function McpPage() {
       <div data-reveal>
         <h1 className="text-2xl font-semibold tracking-tight">Integrations</h1>
         <p className="text-muted-foreground mt-1 text-sm">
-          Connect the tools your agents can call — MCP servers and native app connectors
+          Connect the tools your agents can call — tool servers and native app connectors
         </p>
       </div>
 
       <Tabs value={tab} onValueChange={setTab} className="w-full gap-6">
         <TabsList data-reveal>
-          <TabsTrigger value="servers">MCP Servers</TabsTrigger>
+          <TabsTrigger value="servers">Tool Servers</TabsTrigger>
           <TabsTrigger value="connectors">App Connectors (720+)</TabsTrigger>
         </TabsList>
 
@@ -407,12 +462,12 @@ export default function McpPage() {
 
       <div data-reveal className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h2 className="text-lg font-semibold tracking-tight">MCP servers</h2>
+          <h2 className="text-lg font-semibold tracking-tight">Tool servers</h2>
           <p className="text-muted-foreground mt-1 text-sm">
             Tools your agents can call — remote connections are OAuth-only
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Select value={workspaceId} onValueChange={setWorkspaceId}>
             <SelectTrigger className="w-48">
               <SelectValue placeholder="Workspace" />
@@ -425,25 +480,45 @@ export default function McpPage() {
               ))}
             </SelectContent>
           </Select>
-          <Button
-            variant="outline"
-            onClick={() => setApOpen(true)}
-            disabled={!workspaceId}
-          >
-            <PlugIcon />
-            Add Activepieces
-          </Button>
           <Button onClick={() => setAddOpen(true)} disabled={!workspaceId}>
             <PlusIcon />
             Add server
           </Button>
+          {/* Niche bring-your-own option, demoted to an overflow menu so the
+              primary action stands alone. */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="outline" size="icon" aria-label="More connection options">
+                <DotsThreeIcon weight="bold" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem
+                disabled={!workspaceId}
+                onSelect={() => setApOpen(true)}
+              >
+                <PlugIcon />
+                Add Activepieces (bring your own)
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </div>
 
       {notice && (
-        <Alert data-reveal className="border-emerald-500/30 text-emerald-700 dark:text-emerald-400 [&>svg]:text-emerald-600">
+        <Alert data-reveal variant="success">
           <PlugsConnectedIcon weight="fill" />
-          <AlertDescription className="text-inherit">{notice}</AlertDescription>
+          <AlertDescription className="flex items-center justify-between gap-3">
+            {notice}
+            <button
+              type="button"
+              aria-label="Dismiss notice"
+              onClick={() => setNotice(null)}
+              className="hover:opacity-70 focus-visible:ring-ring shrink-0 rounded px-1 text-base leading-none transition-opacity focus-visible:ring-2 focus-visible:outline-none"
+            >
+              ×
+            </button>
+          </AlertDescription>
         </Alert>
       )}
       {error && (
@@ -462,7 +537,7 @@ export default function McpPage() {
           <span className="text-muted-foreground flex items-center gap-1.5">
             <span className="size-1.5 rounded-full bg-emerald-500" />
             <span className="text-foreground font-semibold">
-              {servers.filter((s) => s.connection.status === 'CONNECTED').length}
+              {servers.filter(isDisplayConnected).length}
             </span>{' '}
             connected
           </span>
@@ -484,7 +559,7 @@ export default function McpPage() {
       )}
 
       {servers === null ? (
-        <div data-reveal className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+        <div data-reveal className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {[0, 1, 2].map((i) => (
             <Skeleton key={i} className="h-52 w-full rounded-2xl" />
           ))}
@@ -495,7 +570,7 @@ export default function McpPage() {
             <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-2xl">
               <PlugsConnectedIcon className="size-6" />
             </div>
-            <h2 className="mt-4 text-lg font-semibold">No MCP servers</h2>
+            <h2 className="mt-4 text-lg font-semibold">No tool servers</h2>
             <p className="text-muted-foreground max-w-sm text-sm">
               Add a GitHub, Slack or Google server and connect it with OAuth so your
               agents can use its tools.
@@ -508,7 +583,7 @@ export default function McpPage() {
         </Card>
       ) : (
         <TooltipProvider>
-        <div data-reveal className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+        <div data-reveal className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {servers.map((server) => {
             const meta = TYPE_META[server.type]
             const status = server.connection.status
@@ -535,8 +610,13 @@ export default function McpPage() {
                       <meta.icon className="size-5" weight="fill" />
                     </div>
                     <div className="min-w-0">
-                      <div className="truncate font-mono text-sm font-semibold">
-                        {server.name}
+                      <div
+                        className={cn(
+                          'truncate text-sm font-semibold',
+                          server.name !== 'activepieces' && 'font-mono',
+                        )}
+                      >
+                        {server.name === 'activepieces' ? 'Automation engine' : server.name}
                       </div>
                       <div className="text-muted-foreground text-xs capitalize">
                         {server.type.toLowerCase()}
@@ -627,21 +707,28 @@ export default function McpPage() {
                         <>
                           {server.allowedTools.slice(0, 6).map((tool) => {
                             const desc = descOf(tool)
-                            const chip = (
+                            // Described chips are focusable buttons so keyboard and
+                            // assistive-tech users can reach the tooltip content.
+                            return desc ? (
+                              <Tooltip key={tool}>
+                                <TooltipTrigger asChild>
+                                  <button
+                                    type="button"
+                                    className="bg-muted focus-visible:ring-ring cursor-default rounded-full px-2 py-0.5 font-mono text-[11px] focus-visible:ring-2 focus-visible:outline-none"
+                                    aria-label={`${humanizeToolName(tool)}: ${desc}`}
+                                  >
+                                    {humanizeToolName(tool)}
+                                  </button>
+                                </TooltipTrigger>
+                                <TooltipContent>{desc}</TooltipContent>
+                              </Tooltip>
+                            ) : (
                               <span
                                 key={tool}
                                 className="bg-muted rounded-full px-2 py-0.5 font-mono text-[11px]"
                               >
-                                {tool}
+                                {humanizeToolName(tool)}
                               </span>
-                            )
-                            return desc ? (
-                              <Tooltip key={tool}>
-                                <TooltipTrigger asChild>{chip}</TooltipTrigger>
-                                <TooltipContent>{desc}</TooltipContent>
-                              </Tooltip>
-                            ) : (
-                              chip
                             )
                           })}
                           {server.allowedTools.length > 6 && (
@@ -692,7 +779,7 @@ export default function McpPage() {
                   ) : (
                     <span className="text-muted-foreground flex items-center gap-1 text-xs">
                       <FolderIcon className="size-3.5" />
-                      In-container
+                      Runs in your workspace
                     </span>
                   )}
                 </div>
@@ -721,8 +808,8 @@ export default function McpPage() {
                 Add Activepieces
               </DialogTitle>
               <DialogDescription>
-                Connects the workspace to an Activepieces MCP server and discovers its
-                tools. The token is encrypted at rest and never leaves the host.
+                Connects your workspace to an Activepieces automation server and discovers its
+                tools. The token is encrypted at rest and never leaves Arken.
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-4 py-4">
@@ -739,10 +826,11 @@ export default function McpPage() {
                   type="url"
                   value={apBaseUrl}
                   onChange={(e) => setApBaseUrl(e.target.value)}
-                  placeholder="http://localhost:8091"
+                  placeholder="https://your-activepieces-host"
                 />
                 <p className="text-muted-foreground text-xs">
-                  The MCP endpoint is <span className="font-mono">&lt;base&gt;/mcp</span>.
+                  The base address of your Activepieces host — Arken connects to it
+                  automatically.
                 </p>
               </div>
               <div className="space-y-2">
@@ -752,14 +840,15 @@ export default function McpPage() {
                   type="password"
                   value={apToken}
                   onChange={(e) => setApToken(e.target.value)}
-                  placeholder="Bearer JWT from /mcp-server/token"
+                  placeholder="Paste your access token"
                   required
                 />
                 <p className="text-muted-foreground text-xs">
-                  POST /v1/projects/&lt;projectId&gt;/mcp-server/token in Activepieces.
+                  Generate an access token in your Activepieces project settings, then
+                  paste it here.
                 </p>
               </div>
-              <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="ap-project">Project ID</Label>
                   <Input
@@ -805,7 +894,7 @@ export default function McpPage() {
                     return <I className="size-4" weight="fill" />
                   })()}
                 </span>
-                Add MCP server
+                Add tool server
               </DialogTitle>
               <DialogDescription>{TYPE_META[type].hint}</DialogDescription>
             </DialogHeader>
@@ -852,7 +941,7 @@ export default function McpPage() {
               </div>
 
               {/* Name + connection */}
-              <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="mcp-name">Name</Label>
                   {isOAuth ? (
@@ -913,7 +1002,7 @@ export default function McpPage() {
                         </>
                       ) : type === 'FILESYSTEM' ? (
                         <>
-                          <FolderIcon className="size-3.5" /> Local — jailed to /workspace
+                          <FolderIcon className="size-3.5" /> Local — sandboxed to your workspace files
                         </>
                       ) : (
                         <>
@@ -953,7 +1042,7 @@ export default function McpPage() {
                         ) : (
                           <span className="size-3 rounded-full border border-current opacity-40" />
                         )}
-                        {t}
+                        {humanizeToolName(t)}
                       </button>
                     )
                   })}
@@ -1061,6 +1150,14 @@ export default function McpPage() {
   )
 }
 
+export default function McpPage() {
+  return (
+    <Suspense>
+      <McpPageInner />
+    </Suspense>
+  )
+}
+
 /* ---------------------------------------------------------------------------
  * Activepieces automation engine — dedicated, self-hosted instance per workspace.
  * Arken provisions and boots the container on demand; this card surfaces its
@@ -1118,7 +1215,8 @@ function ActivepiecesEngineCard({
     return () => clearInterval(timer)
   }, [status, refresh])
 
-  // Enable / Retry / Re-discover all POST provision (idempotent server-side).
+  // Provision now / Retry both POST provision (idempotent server-side).
+  // Tool discovery lives on the grid server card ("Discover tools").
   async function trigger() {
     if (!workspaceId) return
     setBusy(true)
@@ -1154,7 +1252,7 @@ function ActivepiecesEngineCard({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-semibold tracking-tight">
-                Activepieces automation engine
+                Automation engine
               </h3>
               {running && (
                 <Badge className="border-0 bg-emerald-500/10 font-medium text-emerald-700 dark:text-emerald-400">
@@ -1175,7 +1273,7 @@ function ActivepiecesEngineCard({
                 </Badge>
               )}
               {status === 'STOPPED' && (
-                <Badge className="border-0 bg-zinc-500/10 font-medium text-zinc-600 dark:text-zinc-400">
+                <Badge className="bg-muted text-muted-foreground border-0 font-medium">
                   <span className="size-1.5 rounded-full bg-current" />
                   Stopped
                 </Badge>
@@ -1224,16 +1322,7 @@ function ActivepiecesEngineCard({
         <div className="shrink-0">
           {state === null && !error ? (
             <Skeleton className="h-9 w-40 rounded-lg" />
-          ) : running ? (
-            <Button variant="outline" onClick={trigger} disabled={busy}>
-              {busy ? (
-                <CircleNotchIcon className="animate-spin" />
-              ) : (
-                <ArrowsClockwiseIcon />
-              )}
-              Re-discover
-            </Button>
-          ) : pending ? (
+          ) : running ? null : pending ? (
             <Button variant="outline" disabled>
               <CircleNotchIcon className="animate-spin" />
               Booting…
@@ -1295,7 +1384,7 @@ const AUTH_BADGE: Record<ConnectorAuthType, string> = {
   SECRET_TEXT: 'bg-blue-500/10 text-blue-700 dark:text-blue-400',
   CUSTOM_AUTH: 'bg-violet-500/10 text-violet-700 dark:text-violet-400',
   BASIC_AUTH: 'bg-amber-500/10 text-amber-700 dark:text-amber-400',
-  NONE: 'bg-zinc-500/10 text-zinc-600 dark:text-zinc-400',
+  NONE: 'bg-muted text-muted-foreground',
 }
 
 const AUTH_FILTERS: ConnectorAuthType[] = [
@@ -1396,7 +1485,7 @@ function EngineStatusPill({ engine }: { engine: ConnectorsStatus['engine'] }) {
   }
   return (
     <span className="text-muted-foreground flex items-center gap-1.5 text-xs">
-      <span className="size-1.5 rounded-full bg-zinc-400" />
+      <span className="size-1.5 rounded-full bg-muted-foreground/40" />
       Engine provisioning…
     </span>
   )
@@ -1686,16 +1775,21 @@ function ConnectorDetail({
                 </span>
               )}
             </div>
-            <dl className="space-y-1.5 text-[11px]">
-              <div className="flex flex-col gap-0.5">
-                <dt className="text-muted-foreground">Authorize URL</dt>
-                <dd className="font-mono break-all">{connector.oauth.authUrl}</dd>
-              </div>
-              <div className="flex flex-col gap-0.5">
-                <dt className="text-muted-foreground">Token URL</dt>
-                <dd className="font-mono break-all">{connector.oauth.tokenUrl}</dd>
-              </div>
-            </dl>
+            <details className="group">
+              <summary className="text-muted-foreground hover:text-foreground cursor-pointer text-[11px] font-medium">
+                Technical details
+              </summary>
+              <dl className="mt-2 space-y-1.5 text-[11px]">
+                <div className="flex flex-col gap-0.5">
+                  <dt className="text-muted-foreground">Authorize URL</dt>
+                  <dd className="font-mono break-all">{connector.oauth.authUrl}</dd>
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  <dt className="text-muted-foreground">Token URL</dt>
+                  <dd className="font-mono break-all">{connector.oauth.tokenUrl}</dd>
+                </div>
+              </dl>
+            </details>
           </div>
         )}
       </div>
@@ -1780,7 +1874,7 @@ function ConnectorDetail({
             </Button>
             <p className="text-muted-foreground mt-2 text-center text-xs">
               {engine === 'ERROR'
-                ? 'The automation engine hit an error — retry it from the MCP Servers tab.'
+                ? 'The automation engine hit an error — retry it from the Tool Servers tab.'
                 : 'The automation engine is still starting. Connecting will be available once it is running.'}
             </p>
           </>
@@ -1865,8 +1959,13 @@ function AppConnectorsSection({ workspaceId }: { workspaceId: string }) {
     [debounced, category, authType],
   )
 
+  // Tracks the params of the newest reload so a load-more that resolves after
+  // a filter change can discard its now-stale page instead of mixing filter sets.
+  const paramsRef = useRef(params)
+
   // Reload page 0 whenever a filter changes (resets the offset).
   useEffect(() => {
+    paramsRef.current = params
     let cancelled = false
     const run = async () => {
       setItems(null)
@@ -1901,6 +2000,9 @@ function AppConnectorsSection({ workspaceId }: { workspaceId: string }) {
         limit: CONNECTOR_PAGE_SIZE,
         offset: items.length,
       })
+      // Filters changed while this page was in flight — drop it; the reload
+      // effect owns the list for the new filter set.
+      if (paramsRef.current !== params) return
       setItems((prev) => [...(prev ?? []), ...res.items])
       setTotal(res.total)
     } catch (err) {
@@ -1911,6 +2013,9 @@ function AppConnectorsSection({ workspaceId }: { workspaceId: string }) {
   }, [items, params])
 
   const hasMore = items !== null && items.length < total
+
+  // Any server-side filter active (search, category, auth type)?
+  const filtersActive = Boolean(params.q || params.category || params.authType)
 
   // "Connected only" is a client-side filter over the already-loaded page — the
   // set of connected apps is small, so this needs no extra server round-trip.
@@ -1936,7 +2041,7 @@ function AppConnectorsSection({ workspaceId }: { workspaceId: string }) {
           />
         </div>
         <Select value={category} onValueChange={setCategory}>
-          <SelectTrigger className="w-48">
+          <SelectTrigger className="w-48" aria-label="Filter by category">
             <SelectValue placeholder="Category" />
           </SelectTrigger>
           <SelectContent>
@@ -1949,7 +2054,7 @@ function AppConnectorsSection({ workspaceId }: { workspaceId: string }) {
           </SelectContent>
         </Select>
         <Select value={authType} onValueChange={setAuthType}>
-          <SelectTrigger className="w-40">
+          <SelectTrigger className="w-40" aria-label="Filter by auth type">
             <SelectValue placeholder="Auth type" />
           </SelectTrigger>
           <SelectContent>
@@ -2009,30 +2114,68 @@ function AppConnectorsSection({ workspaceId }: { workspaceId: string }) {
 
       {/* Grid / states */}
       {display === null ? (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           {Array.from({ length: 8 }).map((_, i) => (
             <Skeleton key={i} className="h-44 w-full rounded-2xl" />
           ))}
         </div>
       ) : display.length === 0 ? (
         <Card>
-          <CardContent className="flex min-h-56 flex-col items-center justify-center gap-1 text-center">
-            <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-2xl">
-              <MagnifyingGlassIcon className="size-6" />
-            </div>
-            <h3 className="mt-4 text-lg font-semibold">
-              {connectedOnly ? 'No connected apps' : 'No apps match'}
-            </h3>
-            <p className="text-muted-foreground max-w-sm text-sm">
-              {connectedOnly
-                ? 'None of the loaded apps are connected yet. Connect one from its detail panel, or turn off “Connected only”.'
-                : 'Try a different search term, category or auth type.'}
-            </p>
+          <CardContent>
+            {connectedOnly ? (
+              <EmptyCta
+                size="card"
+                className="min-h-56"
+                icon={PlugsConnectedIcon}
+                title="No connected apps"
+                body="None of the loaded apps are connected yet. Connect one from its detail panel."
+                action={
+                  <Button variant="ghost" onClick={() => setConnectedOnly(false)}>
+                    Show all apps
+                  </Button>
+                }
+              />
+            ) : (
+              <EmptyCta
+                size="card"
+                className="min-h-56"
+                icon={MagnifyingGlassIcon}
+                title={
+                  debounced
+                    ? `No apps match “${debounced}”`
+                    : category !== 'all'
+                      ? `No apps in ${prettyCategory(category)}`
+                      : authType !== 'all'
+                        ? `No ${AUTH_LABEL[authType as ConnectorAuthType]} apps`
+                        : 'No apps found'
+                }
+                body={
+                  filtersActive
+                    ? 'Try a different search term, category or auth type.'
+                    : 'The catalog returned no apps — try again shortly.'
+                }
+                action={
+                  filtersActive ? (
+                    <Button
+                      variant="ghost"
+                      onClick={() => {
+                        setQuery('')
+                        setDebounced('')
+                        setCategory('all')
+                        setAuthType('all')
+                      }}
+                    >
+                      Clear filters
+                    </Button>
+                  ) : undefined
+                }
+              />
+            )}
           </CardContent>
         </Card>
       ) : (
         <>
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {display.map((connector) => (
               <ConnectorCard
                 key={connector.name}
